@@ -1,0 +1,60 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { markdownToOutline } from "../src/markdown.ts";
+
+type Node = { text: string; children: Node[] };
+const n = (text: string, ...children: Node[]): Node => ({ text, children });
+
+test("标题按级别嵌套，同级或更高级标题结束上一节", () => {
+  assert.deepEqual(markdownToOutline("# A\n## B\n### C\n## D\n# E"), [
+    n("A", n("B", n("C")), n("D")),
+    n("E"),
+  ]);
+});
+
+test("标题去掉结尾的 # 号，空标题保留为空节点", () => {
+  assert.deepEqual(markdownToOutline("## 标题 ##\n#"), [n("标题"), n("")]);
+});
+
+test("列表按缩进嵌套，并挂在所属标题下", () => {
+  assert.deepEqual(markdownToOutline("# T\n- a\n  - b\n    - c\n- d"), [
+    n("T", n("a", n("b", n("c"))), n("d")),
+  ]);
+});
+
+test("支持 * + 和有序列表标记", () => {
+  assert.deepEqual(markdownToOutline("* a\n+ b\n1. c\n2) d"), [n("a"), n("b"), n("c"), n("d")]);
+});
+
+test("Tab 缩进按 4 列计算", () => {
+  assert.deepEqual(markdownToOutline("- a\n\t- b"), [n("a", n("b"))]);
+});
+
+test("连续段落行合并为一个节点，空行分段", () => {
+  assert.deepEqual(markdownToOutline("第一行\n第二行\n\n第三段"), [n("第一行\n第二行"), n("第三段")]);
+});
+
+test("列表项的续行并入该列表项", () => {
+  assert.deepEqual(markdownToOutline("- a\n  续行"), [n("a\n续行")]);
+});
+
+test("分隔线不被当作列表项，原样保留为文本节点", () => {
+  assert.deepEqual(markdownToOutline("a\n\n---\n\n* * *"), [n("a"), n("---"), n("* * *")]);
+});
+
+test("代码块整体成为一个节点，内部的 # 和 - 不解析，保留原换行", () => {
+  const md = "```js\r\n# 不是标题\r\n- 不是列表\r\n```\r\n后文";
+  assert.deepEqual(markdownToOutline(md), [
+    n("```js\r\n# 不是标题\r\n- 不是列表\r\n```"),
+    n("后文"),
+  ]);
+});
+
+test("列表项里的代码块挂在该列表层级", () => {
+  assert.deepEqual(markdownToOutline("- a\n  - ```\n    x\n    ```"), [n("a", n("```\n    x\n    ```"))]);
+});
+
+test("空输入返回空大纲", () => {
+  assert.deepEqual(markdownToOutline(""), []);
+  assert.deepEqual(markdownToOutline("\n  \n"), []);
+});

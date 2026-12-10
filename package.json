@@ -1,0 +1,25 @@
+{
+  "name": "mubu_cp",
+  "version": "1.0.0",
+  "description": "MCP server for Mubu (幕布) outline notes",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.ts",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node index.ts",
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc",
+    "check": "tsc && node --test \"test/*.test.ts\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.5.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}
