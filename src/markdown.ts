@@ -4,14 +4,35 @@
 export interface OutlineItem {
   text: string;
   note?: string;
+  /** 为 true 时按 rich.ts 的格式语法转换，否则原样写入 */
+  rich?: boolean;
   children?: OutlineItem[];
+}
+
+// 图片 ![说明](网址) 不能上传，转成链接
+const imageToLink = (value: string) => value.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt: string, url: string) => `[${alt || "图片"}](${url})`);
+
+/** Markdown 写入的节点启用格式语法；代码块原样保留 */
+export function richOutline(nodes: ParsedNode[]): OutlineItem[] {
+  return nodes.map(({ text, note, children }) => {
+    const rich = !/^[ \t]*(?:`{3,}|~{3,})/.test(text);
+    return {
+      text: rich ? imageToLink(text) : text,
+      ...(note === undefined ? {} : { note: imageToLink(note) }),
+      rich,
+      children: richOutline(children),
+    };
+  });
 }
 
 /** 幕布返回的大纲节点，只取渲染用到的字段 */
 export interface MubuNode {
+  id?: string;
   text?: string;
   note?: string;
   taskStatus?: number;
+  heading?: number;
+  emoji?: string;
   children?: MubuNode[];
 }
 
@@ -41,30 +62,104 @@ export function htmlToText(html: string | undefined): string {
     });
 }
 
-function nodeToMarkdown(node: MubuNode, depth = 0): string {
+// 幕布 class -> 写入语法（rich.ts）的左右标记；一个 span 有多个 class 时按顺序由外向内包裹
+const MARKS: Record<string, [string, string]> = {
+  codespan: ["`", "`"],
+  mask: ["[=", "=]"],
+  bold: ["**", "**"],
+  italic: ["*", "*"],
+  strikethrough: ["~~", "~~"],
+  underline: ["<u>", "</u>"],
+  "highlight-yellow": ["==", "=="],
+};
+
+function marksFor(cls: string): [string, string] | undefined {
+  const color = cls.match(/^text-color-(\w+)$/)?.[1];
+  if (color) return [`{${color}}`, `{/${color}}`];
+  const bg = cls.match(/^highlight-(\w+)$/)?.[1];
+  if (bg && bg !== "yellow") return [`{bg-${bg}}`, `{/bg-${bg}}`];
+  return MARKS[cls];
+}
+
+// 顶层片段：链接、span（可内嵌一层 span，如关联）、其他标签、文字
+const TOP_LEVEL = /<a\b[^>]*>[\s\S]*?<\/a>|<span\b[^>]*>(?:<span\b[^>]*>[\s\S]*?<\/span>|[^<]|<(?!\/?span\b)[^>]*>)*<\/span>|<[^>]+>|[^<]+/g;
+
+// 字面的格式符号加反斜杠，写回时 rich.ts 会还原
+const escapeRich = (value: string) => value.replace(/[\\`*~=[{<]/g, "\\$&");
+
+/** 幕布节点 HTML -> 写入时用的格式语法，写进去什么就读回什么 */
+export function htmlToRich(html: string | undefined, docId?: string): string {
+  if (!html) return "";
+  return (html.match(TOP_LEVEL) ?? []).map((part) => {
+    const text = escapeRich(htmlToText(part));
+    const classes = (part.match(/^<(?:a|span)\b[^>]*?\bclass="([^"]*)"/)?.[1] ?? "").split(/\s+/).filter(Boolean);
+    if (part.startsWith("<a")) {
+      const href = htmlToText(part.match(/\bhref="([^"]*)"/)?.[1] ?? "");
+      return href ? wrapMarks(classes, `[${text}](${href})`) : text;
+    }
+    if (classes.includes("node-mention")) {
+      // 指向别的文档时带上文档 ID：[[文档ID#文字]]
+      const target = part.match(/\bdata-doc="([^"]*)"/)?.[1];
+      return wrapMarks(classes, target && docId && target !== docId ? `[[${target}#${text.trim()}]]` : `[[${text.trim()}]]`);
+    }
+    if (!text) return text;
+    // 代码放最内层：写入时代码内部不再解析格式
+    classes.sort((a, b) => Number(a === "codespan") - Number(b === "codespan"));
+    // 写入语法要求斜体星号内侧不是空白，所以含斜体时两侧空白移到所有标记外面（空白上的格式看不出来）
+    const [, before, body, after] = classes.includes("italic") ? text.match(/^(\s*)([\s\S]*?)(\s*)$/)! : ["", "", text, ""];
+    if (!body) return text;
+    return before + wrapMarks(classes, body) + after;
+  }).join("");
+}
+
+// 不认识的 class（如 content-link、node-mention）不加标记
+const wrapMarks = (classes: string[], body: string) => classes.reduceRight((inner, cls) => {
+  const marks = marksFor(cls);
+  return marks ? marks[0] + inner + marks[1] : inner;
+}, body);
+
+interface MarkdownOptions {
+  /** 用来区分跨文档关联；不传时所有关联都按 [[文字]] 输出 */
+  docId?: string;
+  /** 每个节点行尾附 <!-- id:XXXX -->，供修改、删除时按 ID 定位 */
+  includeIds?: boolean;
+}
+
+function nodeToMarkdown(node: MubuNode, depth: number, options: MarkdownOptions): string {
+  const { docId } = options;
   const indent = "  ".repeat(depth);
-  const text = htmlToText(node.text).trim();
-  const note = htmlToText(node.note).trim();
-  // taskStatus: 1 = 待办, 2 = 已完成
+  const text = htmlToRich(node.text, docId).trim();
+  const note = htmlToRich(node.note, docId).trim();
+  // 开头标记与写入语法一致：{h1}-{h3} 标题、{emoji:X} 图标、taskStatus 1 = [ ] 待办, 2 = [x] 已完成
   const task = ({ 1: "[ ] ", 2: "[x] " } as Record<number, string>)[node.taskStatus ?? 0] ?? "";
+  const heading = node.heading ? `{h${node.heading}} ` : "";
+  const emoji = node.emoji ? `{emoji:${node.emoji}} ` : "";
 
   // 多行文本的续行缩进到节点下，避免看起来像独立段落
   const body = text.split("\n").join(`\n${indent}  `);
-  let md = text ? `${indent}${depth === 0 ? "## " : "- "}${task}${body}\n` : "";
+  // 带 ID 时空节点也输出，才能按 ID 修改或删除它
+  const id = options.includeIds && node.id ? `${text ? " " : ""}<!-- id:${node.id} -->` : "";
+  let md = text || id ? `${indent}${depth === 0 ? "## " : "- "}${heading}${emoji}${task}${body}${id}\n` : "";
   if (note) md += note.split("\n").map((line) => `${indent}  > ${line}\n`).join("");
-  return md + (node.children ?? []).map((child) => nodeToMarkdown(child, depth + 1)).join("");
+  return md + (node.children ?? []).map((child) => nodeToMarkdown(child, depth + 1, options)).join("");
 }
 
-export function docToMarkdown(name: string | undefined, nodes: MubuNode[]): string {
-  return `# ${name || "Untitled"}\n\n` + nodes.map((node) => nodeToMarkdown(node)).join("");
+export function docToMarkdown(name: string | undefined, nodes: MubuNode[], options: MarkdownOptions = {}): string {
+  return `# ${name || "Untitled"}\n\n` + nodes.map((node) => nodeToMarkdown(node, 0, options)).join("");
 }
 
 // --- Markdown -> 幕布大纲 ---
 
 interface ParsedNode {
   text: string;
+  /** 紧跟在节点下的 > 引用行，作为幕布描述（与 docToMarkdown 的输出对称） */
+  note?: string;
   children: ParsedNode[];
 }
+
+const TABLE_ROW = /^\|.*\|[ \t]*$/;
+const TABLE_SEPARATOR = /^\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/;
+const tableCells = (row: string) => row.trim().slice(1, -1).split("|").map((cell) => cell.trim());
 
 function indentationWidth(whitespace: string): number {
   let width = 0;
@@ -74,12 +169,15 @@ function indentationWidth(whitespace: string): number {
   return width;
 }
 
-// shortcut: parses outline blocks only, use a Markdown parser if more syntax is needed.
+// 支持标题、列表、段落、代码块、引用（转描述）、表格（每行一个节点）；分隔线原样保留为文本
+// shortcut: 不支持 HTML 块、脚注、setext 标题等，需要时换成完整的 Markdown 解析器
 export function markdownToOutline(markdown: string): ParsedNode[] {
   const roots: ParsedNode[] = [];
   const headings: { level: number; node: ParsedNode }[] = [];
   const list: { indent: number; node: ParsedNode }[] = [];
   let paragraph: { parent: ParsedNode | ParsedNode[]; node: ParsedNode } | undefined;
+  // 最近新建的节点；更深缩进的 > 行挂到它的描述上（标题的缩进记为 -1）
+  let last: { indent: number; node: ParsedNode } | undefined;
 
   // Retain the original separators in fenced code, including CRLF.
   const lines = markdown.split(/(\r\n?|\n)/);
@@ -95,6 +193,29 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
     while (list.length && list.at(-1)!.indent >= indent) list.pop();
     const listParent = list.at(-1)?.node;
     const siblings = listParent?.children ?? headings.at(-1)?.node.children ?? roots;
+
+    const quote = content.match(/^>[ \t]?(.*)$/s);
+    if (quote && last && indent > last.indent) {
+      last.node.note = last.node.note === undefined ? quote[1] : `${last.node.note}\n${quote[1]}`;
+      paragraph = undefined;
+      continue;
+    }
+
+    if (TABLE_ROW.test(content) && TABLE_SEPARATOR.test((lines[index + 2] ?? "").trim())) {
+      const headers = tableCells(content);
+      index += 2;
+      while (index + 2 < lines.length && TABLE_ROW.test(lines[index + 2].trim())) {
+        index += 2;
+        const cells = tableCells(lines[index]);
+        const text = cells.map((cell, column) => (headers[column] ? `${headers[column]}：${cell}` : cell)).join(" ｜ ");
+        const node: ParsedNode = { text, children: [] };
+        siblings.push(node);
+        last = { indent, node };
+      }
+      paragraph = undefined;
+      continue;
+    }
+
     const heading = !listParent && indent < 4 && content.match(/^(#{1,6})(?:[ \t]+(.*)|$)/s);
     if (heading) {
       const level = heading[1].length;
@@ -103,6 +224,7 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
       const node: ParsedNode = { text: title, children: [] };
       (headings.at(-1)?.node.children ?? roots).push(node);
       headings.push({ level, node });
+      last = { indent: -1, node };
       paragraph = undefined;
       continue;
     }
@@ -122,19 +244,23 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
       const node: ParsedNode = { text: code, children: [] };
       siblings.push(node);
       if (item) list.push({ indent, node });
+      last = { indent, node };
       paragraph = undefined;
     } else if (item) {
       const node: ParsedNode = { text: item[1], children: [] };
       siblings.push(node);
       list.push({ indent, node });
+      last = { indent, node };
       paragraph = { parent: node, node };
     } else {
-      const text = listParent ? content : line;
+      // 前面没有可挂描述的节点时，引用当普通段落，去掉 >
+      const text = quote ? quote[1] : listParent ? content : line;
       if (paragraph && (paragraph.parent === siblings || (listParent && paragraph.parent === listParent))) {
         paragraph.node.text += `\n${text}`;
       } else {
         const node: ParsedNode = { text, children: [] };
         siblings.push(node);
+        last = { indent, node };
         paragraph = { parent: siblings, node };
       }
     }

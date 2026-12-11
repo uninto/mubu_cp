@@ -2,13 +2,19 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import * as z from "zod";
 import { formatDate, pageText, searchExcerpt } from "./format.ts";
-import { docToMarkdown, markdownToOutline, type OutlineItem } from "./markdown.ts";
+import { docToMarkdown, markdownToOutline, richOutline, type OutlineItem } from "./markdown.ts";
 import {
   apiPost,
   appendOutlineNodes,
   collaborationMemberId,
-  parseDefinition,
+  deleteNode,
+  updateNode,
+  outlineNodes,
   readDocument,
+  type CreatedEntry,
+  type ListResult,
+  type SearchEntry,
+  type SearchResult,
 } from "./mubu-client.ts";
 
 const DOC_PAGE_CHARS = 15000;
@@ -22,7 +28,17 @@ const text = (value: string) => ({ content: [{ type: "text" as const, text: valu
 
 const docId = z.string().describe("文档 ID");
 const parentFolderId = z.string().optional().describe("父文件夹 ID，根目录填 0");
-const contentFormat = z.enum(["text", "markdown"]).optional();
+// markdown 模式的格式语法，实现见 rich.ts
+const RICH_SYNTAX = "；markdown 时支持幕布格式：**加粗** *斜体* ***粗斜体*** ~~删除~~ `代码` [=挖空=] <u>下划线</u> ==黄色高亮== "
+  + "{bg-red|grey|olive|blue|pink|cyan}背景色{/bg-同色} {red|yellow|green|blue|purple}文字颜色{/同色} "
+  + "[文字](https://…) [[本文档里同名节点]] [[文档ID#别的文档里同名节点]] 关联（节点文字须完全相同且唯一）；"
+  + "节点开头可写 {h1}-{h3} 标题、{emoji:💡} 图标、[ ] / [x] 待办；"
+  + "节点下一行缩进写 > 文字 作为描述；表格每行转成一个节点，图片转成链接；"
+  + "格式可以嵌套，链接和关联也可以套格式（如 **[[节点]]**）；"
+  + "要写字面符号时在前面加反斜杠，如 \\*\\* \\[[ \\\\，读取结果里的字面符号也带反斜杠";
+const TARGET = "要{action}的节点：照抄 mubu_get_doc 输出里该节点的文字（纯文字也可），必须在文档里唯一；"
+  + "有重名时用 mubu_get_doc 的 include_ids 拿到 ID，写 id:XXXX";
+const contentFormat =z.enum(["text", "markdown"]).optional();
 
 export function registerTools(server: McpServer): void {
   server.registerTool("mubu_list_docs", {
@@ -32,9 +48,9 @@ export function registerTools(server: McpServer): void {
       folder_id: z.string().optional().describe("文件夹 ID，不填则列根目录"),
     }),
   }, async ({ folder_id }) => {
-    const data = await apiPost("/v3/api/list/get", folder_id ? { folderId: folder_id } : {});
-    const folders = (data.folders || []).map((folder: object) => ({ ...folder, type: "folder" }));
-    const docs = data.documents || [];
+    const data = await apiPost<ListResult>("/v3/api/list/get", folder_id ? { folderId: folder_id } : {});
+    const folders = (data.folders || []).map((folder) => ({ ...folder, type: "folder" }));
+    const docs = (data.documents || []).map((doc) => ({ ...doc, type: "doc" }));
     const lines = [...folders, ...docs].map((d) =>
       `${d.type === "folder" ? "📁" : "📄"} ${d.id} | ${d.name} | ${formatDate(d.updateTime)}`
     );
@@ -42,17 +58,18 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_get_doc", {
-    description: `读取幕布文档内容，转为 Markdown，可附带所在目录；超过 ${DOC_PAGE_CHARS} 字符分页返回`,
+    description: `读取幕布文档内容，转为 Markdown，可附带所在目录；超过 ${DOC_PAGE_CHARS} 字符分页返回。`
+      + "格式按写入语法输出（如 **加粗** [=挖空=] {h2} [ ]），可直接用于 mubu_update_node",
     annotations: READ_ONLY,
     inputSchema: z.object({
       doc_id: docId,
       include_directory: z.boolean().optional().describe("是否同时返回所在目录，默认 false"),
+      include_ids: z.boolean().optional().describe("每个节点行尾附 <!-- id:XXXX -->，默认 false；有重名节点要修改或删除时打开"),
       offset: z.number().int().optional().describe("从第几个字符开始读，默认 0；截断时返回值会给出下一页的 offset"),
     }),
-  }, async ({ doc_id, include_directory, offset }) => {
+  }, async ({ doc_id, include_directory, include_ids, offset }) => {
     const data = await readDocument(doc_id);
-    const definition = parseDefinition(data.definition || {});
-    const md = pageText(docToMarkdown(data.name, definition?.nodes || []), offset ?? 0, DOC_PAGE_CHARS);
+    const md = pageText(docToMarkdown(data.name, outlineNodes(data), { docId: doc_id, includeIds: include_ids }), offset ?? 0, DOC_PAGE_CHARS);
     const content = [{ type: "text" as const, text: md }];
     if (include_directory) {
       const directory = data.directory;
@@ -74,10 +91,11 @@ export function registerTools(server: McpServer): void {
     const query = args.query.trim().replace(/\s+/g, " ");
     if (!query) return text("无结果");
 
-    const search = async (keywords: string): Promise<any[]> => {
-      const data = await apiPost("/v3/api/list/search", { keywords });
-      const documents = (data.documents || data.list || data.results || []).map((doc: object) => ({ ...doc, type: "doc" }));
-      const folders = (data.folders || []).map((folder: object) => ({ ...folder, type: "folder" }));
+    type Hit = SearchEntry & { type: "doc" | "folder" };
+    const search = async (keywords: string): Promise<Hit[]> => {
+      const data = await apiPost<SearchResult>("/v3/api/list/search", { keywords });
+      const documents = (data.documents || data.list || data.results || []).map((doc): Hit => ({ ...doc, type: "doc" }));
+      const folders = (data.folders || []).map((folder): Hit => ({ ...folder, type: "folder" }));
       return [...documents, ...folders];
     };
     const lowerQuery = query.toLowerCase();
@@ -86,7 +104,7 @@ export function registerTools(server: McpServer): void {
     // 幕布按整句匹配，多词整句无结果时改为逐词搜索取交集
     if (!results.length && terms.length > 1) {
       const [first, ...rest] = await Promise.all(terms.map(search));
-      const key = (r: any) => `${r.type}:${r.id}`;
+      const key = (r: Hit) => `${r.type}:${r.id}`;
       const restKeys = rest.map((list) => new Set(list.map(key)));
       results = first.filter((r) => restKeys.every((keys) => keys.has(key(r))));
     }
@@ -111,9 +129,9 @@ export function registerTools(server: McpServer): void {
     description: "最近编辑的文档",
     annotations: READ_ONLY,
   }, async () => {
-    // shortcut: 只取第一页（200 篇）再按更新时间排序，文档更多时需翻页
-    const data = await apiPost("/v3/api/list/get_all_documents_page", { page: 1, pageSize: 200 });
-    const docs: { id: string; name: string; updateTime?: number }[] = data.documents || [];
+    // 实测该接口忽略 page / pageSize（pageSize 3 也返回全部 13 篇，page 2 与 page 1 相同），一次即返回所有文档
+    const data = await apiPost<ListResult>("/v3/api/list/get_all_documents_page", { page: 1, pageSize: 200 });
+    const docs = data.documents || [];
     docs.sort((a, b) => (b.updateTime || 0) - (a.updateTime || 0));
     const lines = docs.slice(0, 20).map((d) => `📄 ${d.id} | ${d.name} | ${formatDate(d.updateTime)}`);
     return text(lines.join("\n") || "空");
@@ -126,13 +144,13 @@ export function registerTools(server: McpServer): void {
       folder_id: parentFolderId,
       name: z.string().describe("文档标题"),
       content: z.string().optional().describe("初始内容（可选）"),
-      content_format: contentFormat.describe("初始内容格式，默认 text"),
+      content_format: contentFormat.describe(`初始内容格式，默认 text${RICH_SYNTAX}`),
     }),
   }, async ({ folder_id, name, content, content_format = "text" }) => {
-    const outline: OutlineItem[] = content_format === "markdown" ? markdownToOutline(content ?? "")
+    const outline: OutlineItem[] = content_format === "markdown" ? richOutline(markdownToOutline(content ?? ""))
       : content ? [{ text: content }] : [];
     const memberId = outline.length ? await collaborationMemberId() : null;
-    const data = await apiPost("/v3/api/list/create_doc", { folderId: folder_id || "0", name });
+    const data = await apiPost<CreatedEntry | null>("/v3/api/list/create_doc", { folderId: folder_id || "0", name });
     const id = data?.doc?.id || data?.id;
     if (!id) throw new Error("幕布未返回新文档 ID，无法确认创建结果");
     if (memberId) {
@@ -153,7 +171,7 @@ export function registerTools(server: McpServer): void {
       name: z.string().describe("文件夹名"),
     }),
   }, async ({ folder_id, name }) => {
-    const data = await apiPost("/v3/api/list/create_folder", { folderId: folder_id || "0", name });
+    const data = await apiPost<CreatedEntry | null>("/v3/api/list/create_folder", { folderId: folder_id || "0", name });
     const id = data?.folder?.id || data?.id;
     if (!id) throw new Error("幕布未返回新文件夹 ID，无法确认创建结果，请先用 mubu_list_docs 检查再重试");
     return text(`文件夹已创建，ID: ${id}`);
@@ -188,7 +206,7 @@ export function registerTools(server: McpServer): void {
       doc_id: z.string().describe("源文档 ID"),
     }),
   }, async ({ doc_id }) => {
-    const data = await apiPost("/v3/api/list/copy_doc", { id: doc_id });
+    const data = await apiPost<CreatedEntry | null>("/v3/api/list/copy_doc", { id: doc_id });
     const id = data?.doc?.id || data?.docId || data?.id;
     // 复制可能已成功，不报错以免重试产生重复副本
     return text(id ? `文档已复制，新文档 ID: ${id}` : "复制请求已成功，但幕布未返回新文档 ID，请用 mubu_recent 查看副本");
@@ -213,17 +231,43 @@ export function registerTools(server: McpServer): void {
       doc_id: docId,
       text: z.string().describe("节点文本，或 content_format 为 markdown 时的 Markdown 内容"),
       note: z.string().optional().describe("备注（可选，仅 text 格式）"),
-      content_format: contentFormat.describe("内容格式，默认 text"),
+      content_format: contentFormat.describe(`内容格式，默认 text${RICH_SYNTAX}`),
     }),
   }, async ({ doc_id, text: body, note, content_format = "text" }) => {
     if (content_format === "markdown" && note !== undefined) {
-      throw new Error("markdown 格式不支持 note，请把备注写进 Markdown 内容");
+      throw new Error("markdown 格式不支持 note 参数，请在节点下一行缩进写「> 描述」");
     }
-    const outline: OutlineItem[] = content_format === "markdown" ? markdownToOutline(body) : [{ text: body, note }];
+    const outline: OutlineItem[] = content_format === "markdown" ? richOutline(markdownToOutline(body)) : [{ text: body, note }];
     if (!outline.length) throw new Error("Markdown 内容为空，没有可追加的节点");
     const memberId = await collaborationMemberId();
     const version = await appendOutlineNodes(doc_id, outline, memberId);
-    return text(`已写入，最新版本: ${version}`);
+    return text(`已写入，最新版本: ${version ?? "未知"}`);
+  });
+
+  server.registerTool("mubu_update_node", {
+    description: "修改文档里的一个已有节点并回读确认：用新内容整体替换它的文字、标题、图标和待办状态，子节点不变",
+    annotations: { destructiveHint: true, idempotentHint: true },
+    inputSchema: z.object({
+      doc_id: docId,
+      target: z.string().describe(TARGET.replace("{action}", "修改")),
+      text: z.string().describe(`节点的完整新内容，没写的开头标记会被清除（如去掉 [ ] 就取消待办）${RICH_SYNTAX.replace("；markdown 时", "；")}`),
+      note: z.string().optional().describe("新描述，支持和 text 一样的行内格式（不含开头标记）；不传则保留原描述，传空字符串则清空"),
+    }),
+  }, async ({ doc_id, target, text: body, note }) => {
+    const version = await updateNode(doc_id, target, body, note, await collaborationMemberId());
+    return text(`已修改，最新版本: ${version ?? "未知"}`);
+  });
+
+  server.registerTool("mubu_delete_node", {
+    description: "删除文档里的一个节点及其全部子节点，并回读确认（会进入幕布的历史版本，但无法用本工具恢复，谨慎）",
+    annotations: { destructiveHint: true },
+    inputSchema: z.object({
+      doc_id: docId,
+      target: z.string().describe(TARGET.replace("{action}", "删除")),
+    }),
+  }, async ({ doc_id, target }) => {
+    const { version, removed } = await deleteNode(doc_id, target, await collaborationMemberId());
+    return text(`已删除 ${removed} 个节点（含子节点），最新版本: ${version ?? "未知"}`);
   });
 
   server.registerTool("mubu_batch_delete", {

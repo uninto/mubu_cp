@@ -1,0 +1,189 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { docToMarkdown, htmlToRich, htmlToText, markdownToOutline, richOutline } from "../src/markdown.ts";
+import { renderRichText } from "../src/rich.ts";
+import { findNode, mentionResolver, outlineNodes, type DocumentData } from "../src/mubu-client.ts";
+
+// 节点 HTML 取自幕布网页编辑器实际保存的数据
+const MENTION = '<span>建立关联 </span><span class="node-mention" id="DnUy2XWhjR" spellcheck="false" contenteditable="false" '
+  + 'data-doc="43hPdWl_GC7" data-node="8AdJG1VGVR" data-text="%5B%5D"><span>标题一</span></span><span></span>';
+const LINK = '<span>链接 </span><a class="content-link" data-id="XrOPNx25eT" target="_blank" spellcheck="false" '
+  + 'rel="noreferrer" href="https://shopify.dev/?a=1&amp;b=2"><span class="content-link-text">Shopify</span></a>';
+
+test("htmlToRich 把幕布格式还原成写入语法", () => {
+  assert.equal(
+    htmlToRich('<span>a </span><span class="bold">粗</span><span class="mask">空</span><span class="codespan">&lt;b&gt;</span>'),
+    "a **粗**[=空=]`\\<b>`",
+  );
+  assert.equal(htmlToRich('<span class="highlight-yellow">黄</span><span class="highlight-red">红底</span><span class="text-color-blue">蓝</span>'),
+    "==黄=={bg-red}红底{/bg-red}{blue}蓝{/blue}");
+  assert.equal(htmlToRich(MENTION), "建立关联 [[标题一]]");
+  assert.equal(htmlToRich(LINK), "链接 [Shopify](https://shopify.dev/?a=1&b=2)");
+  assert.equal(htmlToRich("<span>第一行<br>第二行</span>"), "第一行\n第二行");
+});
+
+test("写入语法经 renderRichText 再 htmlToRich 能原样读回", () => {
+  const source = "a **粗** *斜* ~~删~~ `码` [=空=] <u>下</u> ==亮== {bg-cyan}青底{/bg-cyan} {red}红{/red} [链](https://x.com) [[目标]]";
+  const html = renderRichText(source, (label) => ({ docId: "D", nodeId: "N", label }));
+  assert.equal(htmlToRich(html), source);
+});
+
+test("字面格式符号用反斜杠转义，写入后显示原字符，读回带转义", () => {
+  const mention = (label: string) => ({ docId: "D", nodeId: "N", label });
+  const source = "a \\*\\* b \\[[x]] c \\=\\= d \\`e\\` \\{red}f \\<u>g C:\\\\dir **粗\\*体**";
+  const html = renderRichText(source, mention);
+  assert.equal(htmlToText(html), "a ** b [[x]] c == d `e` {red}f <u>g C:\\dir 粗*体");
+  assert.match(html, /<span class="bold">粗\*体<\/span>/);
+  assert.equal(htmlToRich(html), "a \\*\\* b \\[\\[x]] c \\=\\= d \\`e\\` \\{red}f \\<u>g C:\\\\dir **粗\\*体**");
+  // 不是格式符号前的反斜杠保持原样
+  assert.equal(htmlToText(renderRichText("C:\\dir", mention)), "C:\\dir");
+  // 字面的待办标记不会被当成待办
+  assert.equal(docToMarkdown("T", [{ text: "<span>[ ] 不是待办</span>" }]), "# T\n\n## \\[ ] 不是待办\n");
+});
+
+test("嵌套格式写入为幕布的多 class span，读回保持原写法", () => {
+  const mention = (label: string) => ({ docId: "D", nodeId: "N", label });
+  const html = renderRichText("a **粗{red}红{/red}** [=**挖空粗**=]", mention);
+  assert.equal(html, '<span>a </span><span class="bold">粗</span><span class="bold text-color-red">红</span>'
+    + '<span> </span><span class="mask bold">挖空粗</span>');
+  assert.equal(htmlToRich(html), "a **粗****{red}红{/red}** [=**挖空粗**=]");
+  // 读回的写法再写一次，结果不变
+  assert.equal(renderRichText(htmlToRich(html), mention), html);
+  // 代码内部不解析格式；代码叠加其他格式时读成代码在最内层
+  assert.equal(renderRichText("**`a*b*`**", mention), '<span class="bold codespan">a*b*</span>');
+  assert.equal(htmlToRich('<span class="codespan bold">x</span>'), "**`x`**");
+});
+
+test("斜体两侧带空白、粗斜体、相邻的粗体和斜体都能读出再写回", () => {
+  const mention = (label: string) => ({ docId: "D", nodeId: "N", label });
+  const cases = [
+    ['<span>a</span><span class="italic"> 重点 </span><span>b</span>', "a *重点* b", '<span>a </span><span class="italic">重点</span><span> b</span>'],
+    ['<span class="bold italic"> 粗斜 </span>', " ***粗斜*** ", '<span> </span><span class="bold italic">粗斜</span><span> </span>'],
+    ['<span class="italic bold">斜粗</span>', "***斜粗***", '<span class="bold italic">斜粗</span>'],
+    ['<span class="bold">粗</span><span class="italic">斜</span>', "**粗***斜*", '<span class="bold">粗</span><span class="italic">斜</span>'],
+    ['<span class="italic">斜</span><span class="bold">粗</span>', "*斜***粗**", '<span class="italic">斜</span><span class="bold">粗</span>'],
+    ['<span class="italic">   </span>', "   ", "<span>   </span>"],
+    // 格式跨换行（网页里给多行描述加粗后就是这样存的）
+    ['<span>a</span><span class="bold">甲\n乙</span>', "a**甲\n乙**", '<span>a</span><span class="bold">甲\n乙</span>'],
+    ['<span>a</span><span class="text-color-red strikethrough">甲\n乙</span>', "a{red}~~甲\n乙~~{/red}", '<span>a</span><span class="text-color-red strikethrough">甲\n乙</span>'],
+    // 两段粗斜体之间隔着文字，不能连成一段
+    ['<span class="bold italic">甲</span><span>乙</span><span class="bold italic">x</span>', "***甲***乙***x***", '<span class="bold italic">甲</span><span>乙</span><span class="bold italic">x</span>'],
+  ];
+  for (const [html, rich, rewritten] of cases) {
+    assert.equal(htmlToRich(html), rich);
+    assert.equal(renderRichText(rich, mention), rewritten);
+  }
+});
+
+test("链接和关联带外层格式：读出带标记，写回存成幕布的多 class", () => {
+  const mention = (label: string) => ({ docId: "D", nodeId: "N", label });
+  // HTML 取自幕布网页里选中链接、关联后按 Cmd+B 实际保存的数据（去掉了无关属性）
+  const link = '<span class="bold">前 </span><a class="bold content-link" href="https://mubu.com/"><span class="content-link-text">幕布</span></a>';
+  const ref = '<span class="bold text-color-red node-mention" data-doc="D" data-node="N"><span>标题一</span></span>';
+  assert.equal(htmlToRich(link), "**前 ****[幕布](https://mubu.com/)**");
+  assert.equal(htmlToRich(ref, "D"), "**{red}[[标题一]]{/red}**");
+  const ids = (html: string) => html.replace(/ (?:data-)?id="[^"]*"/g, "");
+  const written = ids(renderRichText("**前 ****[幕布](https://mubu.com/)**", mention));
+  assert.match(written, /^<span class="bold">前 <\/span><a class="bold content-link" [^>]*href="https:\/\/mubu.com\/">/);
+  assert.match(ids(renderRichText("**{red}[[标题一]]{/red}**", mention)), /^<span class="bold text-color-red node-mention" /);
+  assert.equal(htmlToRich(written), "**前 ****[幕布](https://mubu.com/)**");
+});
+
+test("接口返回的文档没有大纲时明确报错，不当成空文档", () => {
+  const node = { id: "a", text: "<span>x</span>" };
+  assert.deepEqual(outlineNodes({ baseVersion: 3, definition: JSON.stringify({ nodes: [node] }) }), [node]);
+  assert.deepEqual(outlineNodes({ baseVersion: 3, definition: { nodes: [node] } }), [node]);
+  // 新建还没写过的文档（版本 0）没有大纲是正常的
+  assert.deepEqual(outlineNodes({ baseVersion: 0 }), []);
+  // 实测：删光所有节点后幕布返回 definition "{}"（版本不为 0），是空文档
+  assert.deepEqual(outlineNodes({ baseVersion: 2, definition: "{}" }), []);
+  for (const document of [{ baseVersion: 3 }, { baseVersion: 3, definition: '{"other":1}' }, { baseVersion: 3, definition: { nodes: {} } }]) {
+    assert.throws(() => outlineNodes(document as DocumentData), /幕布返回的文档格式不认识/);
+  }
+});
+
+test("描述按正文同样的格式语法读出", () => {
+  // note HTML 取自幕布网页里给描述部分加粗后实际保存的数据
+  const nodes = [{ text: "<span>带描述的节点</span>", note: '<span>这是</span><span class="bold">描述</span><br><span>a*b</span>' }];
+  assert.equal(docToMarkdown("T", nodes), "# T\n\n## 带描述的节点\n  > 这是**描述**\n  > a\\*b\n");
+});
+
+test("跨文档关联：读出带文档 ID，写入到指定文档里找唯一同名节点", () => {
+  // 结构取自幕布网页里 @ 选择术语表节点后实际保存的数据
+  const html = '<span>参考</span><span class="node-mention" id="57nMp1UtVP" spellcheck="false" contenteditable="false" '
+    + 'data-doc="7FuxitPPW67" data-node="r74puz82gv" data-text="%5B%5D"><span>Snippet：片段</span></span><span></span>';
+  assert.equal(htmlToRich(html, "7FuxitPPW67"), "参考[[Snippet：片段]]");
+  assert.equal(htmlToRich(html, "43hPdWl_GC7"), "参考[[7FuxitPPW67#Snippet：片段]]");
+
+  const local = [{ id: "L1", text: "<span>标题一</span>" }, { id: "L2", text: "<span>C#基础</span>" }];
+  const external = new Map<string, any>([
+    ["7FuxitPPW67", [{ id: "r74puz82gv", text: "<span>Snippet：片段</span>", children: [{ id: "x", text: "<span>重名</span>" }, { id: "y", text: "<span>重名</span>" }] }]],
+    ["broken", new Error("无权限")],
+  ]);
+  const resolve = mentionResolver("43hPdWl_GC7", local, [], external);
+  assert.deepEqual(resolve("7FuxitPPW67#Snippet：片段"), { docId: "7FuxitPPW67", nodeId: "r74puz82gv", label: "Snippet：片段" });
+  assert.deepEqual(resolve("标题一"), { docId: "43hPdWl_GC7", nodeId: "L1", label: "标题一" });
+  assert.deepEqual(resolve("C#基础"), { docId: "43hPdWl_GC7", nodeId: "L2", label: "C#基础" }); // 本文档整段同名优先
+  assert.deepEqual(resolve("43hPdWl_GC7#标题一"), { docId: "43hPdWl_GC7", nodeId: "L1", label: "标题一" });
+  assert.throws(() => resolve("7FuxitPPW67#重名"), /2 个同名节点/);
+  assert.throws(() => resolve("7FuxitPPW67#没有"), /找不到关联目标/);
+  assert.throws(() => resolve("broken#x"), /读取失败：无权限/);
+});
+
+test("重名节点可以按 ID 定位：get_doc 带 ID 输出，target 写 id:XXXX 或照抄整行", () => {
+  const nodes = [
+    { id: "W1", text: "<span>第 1 周</span>", children: [{ id: "R1", text: "<span>复习</span>", note: "<span>周末</span>" }] },
+    { id: "W2", text: "<span>第 2 周</span>", children: [{ id: "R2", text: "<span>复习</span>", taskStatus: 1 }] },
+    { id: "E1", text: "" },
+  ];
+  assert.equal(docToMarkdown("T", nodes, { includeIds: true }),
+    "# T\n\n## 第 1 周 <!-- id:W1 -->\n  - 复习 <!-- id:R1 -->\n    > 周末\n## 第 2 周 <!-- id:W2 -->\n  - [ ] 复习 <!-- id:R2 -->\n## <!-- id:E1 -->\n");
+  // 默认输出不变
+  assert.equal(docToMarkdown("T", nodes), "# T\n\n## 第 1 周\n  - 复习\n    > 周末\n## 第 2 周\n  - [ ] 复习\n");
+
+  assert.throws(() => findNode(nodes, "复习"), /2 个同名节点.*include_ids/);
+  assert.deepEqual(findNode(nodes, "id:R2").path, ["nodes", 1, "children", 0]);
+  assert.equal(findNode(nodes, "  - [ ] 复习 <!-- id:R2 -->").node.id, "R2");
+  assert.equal(findNode(nodes, "## <!-- id:E1 -->").node.id, "E1");
+  assert.throws(() => findNode(nodes, "id:NOPE"), /找不到 ID 为 NOPE 的节点/);
+});
+
+test("Markdown 引用转描述、表格每行一个节点、图片转链接，get_doc 输出能原样写回", () => {
+  const md = [
+    "> 独立引用",
+    "",
+    "| 术语 | Vue |", "| --- | :-: |", "| Section | 页面组件 |", "| Block | 子组件 |",
+    "![架构图](https://x.com/a.png) 和 ![](https://x.com/b.png)",
+    "## 周计划", "  > 每周日复盘", "  > 第二行", "  - [ ] 学 Liquid", "    > **重点**：过滤器",
+  ].join("\n");
+  assert.deepEqual(richOutline(markdownToOutline(md)).map(({ text, note, children }) => ({ text, note, kids: children?.map((c) => [c.text, c.note]) })), [
+    { text: "独立引用", note: undefined, kids: [] },
+    { text: "术语：Section ｜ Vue：页面组件", note: undefined, kids: [] },
+    { text: "术语：Block ｜ Vue：子组件", note: undefined, kids: [] },
+    { text: "[架构图](https://x.com/a.png) 和 [图片](https://x.com/b.png)", note: undefined, kids: [] },
+    { text: "周计划", note: "每周日复盘\n第二行", kids: [["[ ] 学 Liquid", "**重点**：过滤器"]] },
+  ]);
+  // get_doc 的输出（带描述）写回后结构一致
+  const nodes = [{ text: "<span>周计划</span>", note: "<span>每周日复盘</span>", children: [{ text: "<span>学</span>", note: '<span class="bold">重点</span>' }] }];
+  const back = markdownToOutline(docToMarkdown("T", nodes).replace(/^# T\n\n/, ""));
+  assert.deepEqual(back, [{ text: "周计划", note: "每周日复盘", children: [{ text: "学", note: "**重点**", children: [] }] }]);
+});
+
+test("docToMarkdown 输出标题、图标、待办标记和行内格式", () => {
+  const nodes = [{ text: "<span>周计划</span>", heading: 2, emoji: "📅", children: [
+    { text: '<span class="bold">学 Liquid</span>', taskStatus: 2 },
+  ] }];
+  assert.equal(docToMarkdown("T", nodes), "# T\n\n## {h2} {emoji:📅} 周计划\n  - [x] **学 Liquid**\n");
+});
+
+test("findNode 按纯文字或带格式的写法定位唯一节点，并给出路径", () => {
+  const nodes = [
+    { id: "A", text: "<span>顶层</span>", children: [{ id: "B", text: '<span class="bold">粗体</span>', taskStatus: 1 }] },
+    { id: "C", text: "<span>重名</span>" },
+    { id: "D", text: "<span>重名</span>" },
+  ];
+  assert.deepEqual(findNode(nodes, "粗体"), { node: nodes[0].children![0], path: ["nodes", 0, "children", 0], parentId: "A", index: 0 });
+  assert.equal(findNode(nodes, "[ ] **粗体**").node.id, "B");
+  assert.throws(() => findNode(nodes, "重名"), /2 个/);
+  assert.throws(() => findNode(nodes, "不存在"), /找不到/);
+});

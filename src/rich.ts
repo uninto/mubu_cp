@@ -1,0 +1,99 @@
+// Markdown 风格的格式语法 -> 幕布节点 HTML 与节点字段（标题、图标、待办）
+import { randomBytes } from "node:crypto";
+
+export interface MentionTarget {
+  docId: string;
+  nodeId: string;
+  label: string;
+}
+
+export interface RichPrefix {
+  text: string;
+  heading?: number;
+  emoji?: string;
+  taskStatus?: number;
+}
+
+export const randomId = () => randomBytes(8).toString("base64url").slice(0, 10);
+
+// 反斜杠转义：\* \[ 等先换成私用区占位字符躲过格式匹配，输出时再还原成字面字符
+const hideEscapes = (value: string) =>
+  value.replace(/\\([!-/:-@[-`{-~])/g, (_, char: string) => String.fromCharCode(0xe000 + char.charCodeAt(0)));
+const restoreEscapes = (value: string) =>
+  value.replace(/[-]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xe000));
+
+const escapeHtml = (value: string) =>
+  restoreEscapes(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+const escapeAttr = (value: string) => escapeHtml(value).replaceAll('"', "&quot;");
+// 幕布编辑区是 white-space: pre-wrap，换行存原样 \n；写 <br> 会被网页编辑器丢掉
+const plain = (value: string) => escapeHtml(value).replace(/\r\n?/g, "\n");
+const span = (cls: string, value: string) => `<span${cls ? ` class="${cls}"` : ""}>${plain(value)}</span>`;
+
+// 节点开头的标记：{h1}-{h3} 标题、{emoji:X} 图标、[ ] / [x] 待办，可任意组合
+const PREFIX = /^(?:\{h([1-3])\}|\{emoji:([^}\s]+)\}|\[([ xX])\])(?:[ \t]+|$)/;
+
+export function parseRichPrefix(source: string): RichPrefix {
+  const result: RichPrefix = { text: source };
+  for (let match; (match = result.text.match(PREFIX));) {
+    if (match[1]) result.heading = Number(match[1]);
+    else if (match[2]) result.emoji = match[2];
+    else result.taskStatus = match[3] === " " ? 1 : 2;
+    result.text = result.text.slice(match[0].length);
+  }
+  return result;
+}
+
+// 格式可以嵌套，叠加的格式合并成幕布的多 class span；代码内部不再解析
+const INLINE = new RegExp([
+  /`([^`]+)`/.source, // 1 代码
+  /\[=(.+?)=\]/.source, // 2 挖空
+  /\*\*\*([^*\s](?:.*?[^*\s])??)\*\*\*/.source, // 3 粗斜体，须在加粗前面，否则 ***x*** 会被拆错；?? 惰性，否则会吞到下一段粗斜体
+  /\*\*(.+?)\*\*/.source, // 4 加粗
+  /~~(.+?)~~/.source, // 5 删除线
+  /==(.+?)==/.source, // 6 高亮
+  /<u>(.+?)<\/u>/.source, // 7 下划线
+  /\*([^*\s](?:[^*]*[^*\s])?)\*/.source, // 8 斜体，星号内侧不能是空白，避免误伤「a * b * c」
+  /\[\[(.+?)\]\]/.source, // 9 关联
+  /\[([^\]]+)\]\(([^)\s]+)\)/.source, // 10 链接文字, 11 网址
+  /\{(?<color>red|yellow|green|blue|purple)\}(.+?)\{\/\k<color>\}/.source, // 12 颜色, 13 文字
+  /\{bg-(?<bg>yellow|red|grey|olive|blue|pink|cyan)\}(.+?)\{\/bg-\k<bg>\}/.source, // 14 背景色, 15 文字
+].join("|"), "gs"); // s：格式可以跨换行，网页里给多行描述加粗就是这样存的
+
+const CLASSES = [, "codespan", "mask", "bold italic", "bold", "strikethrough", "highlight-yellow", "underline", "italic"];
+
+export function renderRichText(raw: string, resolveMention: (label: string) => MentionTarget): string {
+  return renderInline(hideEscapes(raw), [], resolveMention) || "<span></span>";
+}
+
+function renderInline(source: string, classes: string[], resolveMention: (label: string) => MentionTarget): string {
+  const wrap = (value: string) => span(classes.join(" "), value);
+  const nested = (value: string, cls: string) => renderInline(value, [...classes, cls], resolveMention);
+  let html = "";
+  let last = 0;
+  for (const match of source.matchAll(INLINE)) {
+    if (match.index > last) html += wrap(source.slice(last, match.index));
+    last = match.index + match[0].length;
+    const styled = CLASSES.findIndex((_, group) => group > 0 && match[group] !== undefined);
+    if (styled === 1) {
+      html += span([...classes, "codespan"].join(" "), match[1]);
+    } else if (styled > 0) {
+      html += nested(match[styled], CLASSES[styled]!);
+    } else if (match[9] !== undefined) {
+      // 外层格式合进 class，与幕布网页加粗关联、链接后保存的一致（如 bold node-mention）
+      const { docId, nodeId, label } = resolveMention(restoreEscapes(match[9]));
+      const dataText = encodeURIComponent(JSON.stringify([{ type: 1, text: label, style: {} }]));
+      html += `<span class="${[...classes, "node-mention"].join(" ")}" id="${randomId()}" spellcheck="false" contenteditable="false" `
+        + `data-doc="${escapeAttr(docId)}" data-node="${escapeAttr(nodeId)}" data-text="${dataText}"><span>${plain(label)}</span></span>`;
+    } else if (match[10] !== undefined) {
+      if (!/^https?:\/\//i.test(match[11])) throw new Error(`链接只支持 http(s) 网址：${restoreEscapes(match[11])}`);
+      html += `<a class="${[...classes, "content-link"].join(" ")}" data-id="${randomId()}" target="_blank" spellcheck="false" rel="noreferrer" `
+        + `href="${escapeAttr(match[11])}"><span class="content-link-text">${plain(match[10])}</span></a>`;
+    } else if (match[12] !== undefined) {
+      html += nested(match[13], `text-color-${match[12]}`);
+    } else {
+      html += nested(match[15], `highlight-${match[14]}`);
+    }
+  }
+  if (last < source.length) html += wrap(source.slice(last));
+  return html;
+}
