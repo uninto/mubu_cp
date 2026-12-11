@@ -20,23 +20,149 @@ export interface RichPrefix {
 export const randomId = () => randomBytes(8).toString("base64url").slice(0, 10);
 
 // 反斜杠转义：\* \[ 等先换成私用区占位字符躲过格式匹配，输出时再还原成字面字符
-const hideEscapes = (value: string) =>
-  value.replace(/\\([!-/:-@[-`{-~])/g, (_, char: string) => String.fromCharCode(0xe000 + char.charCodeAt(0)));
+const ESCAPE = /\\([!-/:-@[-`{-~])/g;
+const hideEscape = (char: string) => String.fromCharCode(0xe000 + char.charCodeAt(0));
 const restoreEscapes = (value: string) =>
   value.replace(/[-]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xe000));
+export const unescapeMarkdown = (value: string) => value.replace(ESCAPE, "$1");
 
 const escapeHtml = (value: string) =>
-  restoreEscapes(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 const escapeAttr = (value: string) => escapeHtml(value).replaceAll('"', "&quot;");
 // 幕布编辑区是 white-space: pre-wrap，换行存原样 \n；写 <br> 会被网页编辑器丢掉
 const plain = (value: string) => escapeHtml(value).replace(/\r\n?/g, "\n");
 const span = (cls: string, value: string) => `<span${cls ? ` class="${cls}"` : ""}>${plain(value)}</span>`;
 
+/** 按源文顺序解析代码，同时可收集代码外的链接、图片和关联范围。 */
+export function inlineCodeSpans(source: string, protectedRanges?: { start: number; end: number }[]): { start: number; end: number; text: string }[] {
+  const runs = [...source.matchAll(/`+/g)];
+  if (runs.length < 2 && !protectedRanges) return [];
+  const nextByLength = new Map<number, number>();
+  const closing: { same?: number; shorter?: number }[] = [];
+  for (let index = runs.length - 1; index >= 0; index--) {
+    const length = runs[index][0].length;
+    closing[index] = { same: nextByLength.get(length), shorter: nextByLength.get(length - 1) };
+    nextByLength.set(length, index);
+  }
+  const spans: { start: number; end: number; text: string }[] = [];
+  const linkStart = /\\[!-/:-@[-`{-~]|!?\[/g;
+  let nextMarker = source.includes("](") || source.includes("]]") ? linkStart.exec(source) : null;
+  const labelBoundary = /\\[\s\S]|(\])/g;
+  const mentionBoundary = /\\[\s\S]|(\]\])/g;
+  let labelEnd = -1;
+  let mentionEnd = -1;
+  let destinationEnd = 0;
+  let linkEnd = 0;
+  for (let index = 0; index < runs.length || protectedRanges && nextMarker; index++) {
+    const opening = runs[index];
+    if (opening && opening.index < linkEnd) continue;
+    // 较早开始的链接或代码先占用范围，网址中的反引号不能开启代码。
+    while (nextMarker && (!opening || nextMarker.index < opening.index)) {
+      const { 0: mark, index: start } = nextMarker;
+      const escapedImage = mark === "\\!" && source[linkStart.lastIndex] === "[";
+      let end = 0;
+      if (mark === "[" && source[start + 1] === "[") {
+        const labelStart = start + 2;
+        if (labelStart > mentionEnd) mentionEnd = nextBoundary(mentionBoundary, source, labelStart);
+        if (mentionEnd > labelStart && mentionEnd < source.length) end = mentionEnd + 2;
+      }
+      if (!end && (escapedImage || mark === "[" || mark === "![")) {
+        const bracket = escapedImage ? linkStart.lastIndex : linkStart.lastIndex - 1;
+        if (bracket >= labelEnd) {
+          labelEnd = nextBoundary(labelBoundary, source, bracket + 1);
+          destinationEnd = source[labelEnd + 1] === "(" ? inlineLinkDestination(source, labelEnd + 2)?.end ?? 0 : 0;
+        }
+        if (destinationEnd && (mark !== "[" || validLinkLabel(source, bracket + 1, labelEnd))) end = destinationEnd;
+      }
+      if (end) {
+        protectedRanges?.push({ start, end });
+        linkStart.lastIndex = linkEnd = end;
+      }
+      nextMarker = linkStart.exec(source);
+      if (opening && opening.index < linkEnd) break;
+    }
+    if (!opening) break;
+    if (opening.index < linkEnd) continue;
+    let start = opening.index;
+    let length = opening[0].length;
+    let slash = start - 1;
+    while (source[slash] === "\\") slash--;
+    if ((start - slash - 1) % 2) {
+      start++;
+      length--;
+    }
+    const close = start === opening.index ? closing[index].same : closing[index].shorter;
+    if (close === undefined) continue;
+    const end = runs[close].index + length;
+    let text = source.slice(start + length, runs[close].index);
+    if (text.startsWith(" ") && text.endsWith(" ") && /[^ ]/.test(text)) text = text.slice(1, -1);
+    spans.push({ start, end, text });
+    index = close;
+    if (nextMarker && nextMarker.index < end) {
+      linkStart.lastIndex = end;
+      nextMarker = linkStart.exec(source);
+    }
+  }
+  return spans;
+}
+
+function nextBoundary(pattern: RegExp, source: string, start: number): number {
+  pattern.lastIndex = start;
+  let match;
+  do { match = pattern.exec(source); } while (match && !match[1]);
+  return match?.index ?? source.length;
+}
+
+/** 从左括号后开始读网址，区分网址内的括号与外层结束括号 */
+export function inlineLinkDestination(source: string, start: number): { end: number; href: string } | undefined {
+  let depth = 0;
+  for (let index = start; index < source.length; index++) {
+    const char = source[index];
+    if (/\s/.test(char)) return;
+    if (char === "\\" && /[!-/:-@[-`{-~]/.test(source[index + 1] ?? "")) {
+      index++;
+    } else if (char === "(") {
+      depth++;
+    } else if (char === ")" && depth-- === 0) {
+      if (index > start) return { end: index + 1, href: source.slice(start, index) };
+      return;
+    }
+  }
+}
+
+const LINK_LABEL = /\[((?:\\.|[^\\\]])*)\]\(/sy;
+
+function validLinkLabel(source: string, start: number, end: number): boolean {
+  if (start === end) return false;
+  // [=文字=] 原本优先作为挖空格式，即使它紧跟着括号。
+  if (end - start < 3 || source[start] !== "=" || source[end - 1] !== "=") return true;
+  let slash = end - 2;
+  while (source[slash] === "\\") slash--;
+  return (end - slash - 2) % 2 === 1;
+}
+
+function readInlineLink(source: string, start: number, image: boolean) {
+  LINK_LABEL.lastIndex = start;
+  const label = LINK_LABEL.exec(source)?.[1];
+  if (label === undefined || !image && !validLinkLabel(source, start + 1, start + 1 + label.length)) return;
+  const destination = inlineLinkDestination(source, LINK_LABEL.lastIndex);
+  if (destination) return { ...destination, label };
+}
+
 // 标签规则照抄幕布网页前端（tb 正则）：# 前是开头、分隔符或汉字，标签到分隔符或结尾为止
 // shortcut: 只在同一段文字内判断边界（格式交界处与网页可能不同），也不生成网页开启 atTagEnabled 时的 @标签
 const TAG_SEP = String.raw`(),.!?';:（），。！？“”"；：/\[\]​\s*` + "`~～<>";
-const TAG = new RegExp(`(^|[${TAG_SEP}]|[\\u4e00-\\u9fa5])(#[^#${TAG_SEP}]+?)(?=$|[${TAG_SEP}])`, "g");
+const TAG_LEFT_SEP = TAG_SEP + "\\u4e00-\\u9fa5";
+const TAG = new RegExp(`(^|[${TAG_LEFT_SEP}])(#[^#${TAG_SEP}]+?)(?=$|[${TAG_SEP}])`, "g");
 const ESCAPED_HASH = String.fromCharCode(0xe000 + "#".charCodeAt(0));
+const TAG_BOUNDARY = "\u200b\u200b";
+const tagLeft = new RegExp(`[${TAG_LEFT_SEP}]`);
+const tagRight = new RegExp(`[${TAG_SEP}]`);
+
+/** 为贴着正文的标签保留边界，写入时移除这对零宽分隔符。 */
+export function tagBoundary(left: string, right: string, leftTag: boolean, rightTag: boolean): string {
+  return (leftTag && !tagRight.test(right)) || (rightTag && !tagLeft.test(left)) ? TAG_BOUNDARY : "";
+}
 
 /** 一段无格式语法的文字：识别其中的 #标签，其余按普通文字输出 */
 function textWithTags(cls: string, value: string): string {
@@ -47,11 +173,14 @@ function textWithTags(cls: string, value: string): string {
   let last = 0;
   for (const match of visible.matchAll(TAG)) {
     const start = match.index + match[1].length;
-    if (start > last) html += span(cls, visible.slice(last, start));
-    html += span(tagCls, match[2]);
+    const before = visible.slice(last, start);
+    const text = before.endsWith(TAG_BOUNDARY) ? before.slice(0, -TAG_BOUNDARY.length) : before;
+    if (text) html += span(cls, restoreEscapes(text));
+    html += span(tagCls, restoreEscapes(match[2]));
     last = start + match[2].length;
+    if (visible.startsWith(TAG_BOUNDARY, last)) last += TAG_BOUNDARY.length;
   }
-  return last < visible.length ? html + span(cls, visible.slice(last)) : html;
+  return last < visible.length ? html + span(cls, restoreEscapes(visible.slice(last))) : html;
 }
 
 // 节点开头的标记：{h1}-{h3} 标题、{emoji:X} 图标、[ ] / [x] 待办、{due:日期[ 时间]} 日期、{remind:类型} 提醒，可任意组合；
@@ -97,8 +226,9 @@ export function taskDate({ due, remind }: Pick<RichPrefix, "due" | "remind">): T
   const parts = due.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?$/);
   if (!parts) throw new Error(`日期格式应为 {due:2026-01-31} 或 {due:2026-01-31 09:30}：${due}`);
   const [year, month, day, hour = 0, minute = 0] = parts.slice(1).map((value) => (value === undefined ? undefined : Number(value)));
-  const date = new Date(year!, month! - 1, day!, hour, minute);
-  if (date.getMonth() !== month! - 1 || date.getDate() !== day || date.getHours() !== hour || date.getMinutes() !== minute) {
+  const date = new Date(`${parts[1]}-${parts[2]}-${parts[3]}T${parts[4] ?? "00"}:${parts[5] ?? "00"}:00`);
+  if (date.getFullYear() !== year || date.getMonth() !== month! - 1 || date.getDate() !== day
+    || date.getHours() !== hour || date.getMinutes() !== minute) {
     throw new Error(`日期不存在：${due}`);
   }
   const timed = parts[4] !== undefined;
@@ -120,57 +250,150 @@ export function taskDate({ due, remind }: Pick<RichPrefix, "due" | "remind">): T
   return { deadline: date.getTime() / 1000, remindAt, deadlineType: timed ? "datetime" : "date", remindType: remind ?? "" };
 }
 
-// 格式可以嵌套，叠加的格式合并成幕布的多 class span；代码内部不再解析
-const INLINE = new RegExp([
-  /`([^`]+)`/.source, // 1 代码
-  /\[=(.+?)=\]/.source, // 2 挖空
-  /\*\*\*([^*\s](?:.*?[^*\s])??)\*\*\*/.source, // 3 粗斜体，须在加粗前面，否则 ***x*** 会被拆错；?? 惰性，否则会吞到下一段粗斜体
-  /\*\*(.+?)\*\*/.source, // 4 加粗
-  /~~(.+?)~~/.source, // 5 删除线
-  /==(.+?)==/.source, // 6 高亮
-  /<u>(.+?)<\/u>/.source, // 7 下划线
-  /\*([^*\s](?:[^*]*[^*\s])?)\*/.source, // 8 斜体，星号内侧不能是空白，避免误伤「a * b * c」
-  /\[\[(.+?)\]\]/.source, // 9 关联
-  /\[([^\]]+)\]\(([^)\s]+)\)/.source, // 10 链接文字, 11 网址
-  /\{(?<color>red|yellow|green|blue|purple)\}(.+?)\{\/\k<color>\}/.source, // 12 颜色, 13 文字
-  /\{bg-(?<bg>yellow|red|grey|olive|blue|pink|cyan)\}(.+?)\{\/bg-\k<bg>\}/.source, // 14 背景色, 15 文字
-].join("|"), "gs"); // s：格式可以跨换行，网页里给多行描述加粗就是这样存的
+type InlineAtom = { code: string } | { literal: string } | { mention: string } | { label: string; href: string };
 
-const CLASSES = [, "codespan", "mask", "bold italic", "bold", "strikethrough", "highlight-yellow", "underline", "italic"];
+// 先把代码、链接、关联保留下来，格式标记不会误匹配其中的星号和反斜杠。
+function protectInline(source: string, atoms: InlineAtom[]): string {
+  const codeSpans = new Map(inlineCodeSpans(source).map((span) => [span.start, span]));
+  const marker = /\\([!-/:-@[-`{-~])|\[|`+|[\x00\x01-]/g;
+  const mention = /\[\[((?:\\.|[^\\\]]|\](?!\]))+)\]\]/sy;
+  let cursor = 0;
+  let protectedText = "";
+  for (let match; (match = marker.exec(source));) {
+    const { index } = match;
+    const code = codeSpans.get(index);
+    let atom: InlineAtom | undefined;
+    let end = marker.lastIndex;
+    if (code) {
+      atom = { code: code.text };
+      end = code.end;
+    } else if (match[0] === "[" || match[0] === "\\!" && source[end] === "[") {
+      const escapedImage = match[0] === "\\!";
+      mention.lastIndex = index;
+      const reference = !escapedImage && mention.exec(source);
+      if (reference) {
+        atom = { mention: unescapeMarkdown(reference[1]) };
+        end = mention.lastIndex;
+      } else {
+        const link = readInlineLink(source, escapedImage ? end : index, escapedImage);
+        if (link) {
+          end = link.end;
+          atom = escapedImage ? { literal: unescapeMarkdown(source.slice(index, end)) }
+            : { label: unescapeMarkdown(link.label), href: unescapeMarkdown(link.href) };
+        }
+      }
+    } else if (!match[1] && match[0][0] !== "`") {
+      atom = { literal: match[0] };
+    }
 
-export function renderRichText(raw: string, resolveMention: (label: string) => MentionTarget): string {
-  return renderInline(hideEscapes(raw), [], resolveMention) || "<span></span>";
+    if (!atom && !match[1]) continue;
+    const replacement = atom ? `\x00${atoms.push(atom) - 1}\x00` : hideEscape(match[1]);
+    protectedText += source.slice(cursor, index) + replacement;
+    cursor = marker.lastIndex = end;
+  }
+  return protectedText + source.slice(cursor);
 }
 
-function renderInline(source: string, classes: string[], resolveMention: (label: string) => MentionTarget): string {
-  const wrap = (value: string) => textWithTags(classes.join(" "), value);
-  const nested = (value: string, cls: string) => renderInline(value, [...classes, cls], resolveMention);
+const EMPHASIS = ["", "italic", "bold", "bold italic"];
+
+// 每段连续星号可以先关闭内层格式，再关闭外层或开启下一段（如 **粗***斜*）。
+function pairEmphasis(source: string): string {
+  const open: { index: number; width: number }[] = [];
+  const delimiters = new Map<number, { width: number; token: string }>();
+  const runs = [...source.matchAll(/\*+/g)];
+  for (const [index, match] of runs.entries()) {
+    let start = match.index;
+    let remaining = match[0].length;
+    const precededByText = start > 0 && !/\s/.test(source[start - 1]);
+    const nextRun = runs[index + 1];
+    // 空白包围的双星号不能拆开下一段星号即可闭合的粗斜体。
+    if (remaining === 2 && open.at(-1)?.width === 3 && !precededByText && /\s/.test(source[start + remaining] ?? "")
+      && nextRun?.[0].length === 3 && /\S/.test(source[nextRun.index - 1])) continue;
+    while (open.length && remaining) {
+      const opening = open.at(-1)!;
+      const width = Math.min(opening.width, remaining);
+      // 斜体内的 ** 优先开启粗体；下一段只有单星号时仍能拆成相邻斜体。
+      const adjacentItalics = nextRun?.[0].length === 1 && /\S/.test(source[start + remaining] ?? "");
+      if (width === 1 && (!precededByText || opening.width === 2 || remaining === 2 && !adjacentItalics)) {
+        // 一个没有闭合的斜体标记不能挡住外层粗体的结束。
+        if (opening.width !== 1 || remaining < 2 || !open.slice(0, -1).some((run) => run.width >= 2)) break;
+        open.pop();
+        continue;
+      }
+      if (width === 3 && !precededByText) break;
+      opening.width -= width;
+      remaining -= width;
+      const id = delimiters.size;
+      delimiters.set(opening.index + opening.width, { width, token: `\x01${id}:${EMPHASIS[width]}\x01` });
+      delimiters.set(start, { width, token: `\x01${id}:/${width}\x01` });
+      if (!opening.width) open.pop();
+      start += width;
+    }
+    const next = source[start + remaining];
+    if (remaining === 2 || (remaining === 1 || remaining === 3) && next && !/\s/.test(next)) {
+      open.push({ index: start, width: remaining });
+    }
+  }
+  let normalized = "";
+  let cursor = 0;
+  for (const [index, { width, token }] of [...delimiters].sort(([left], [right]) => left - right)) {
+    normalized += source.slice(cursor, index) + token;
+    cursor = index + width;
+  }
+  return normalized + source.slice(cursor);
+}
+
+// 不同类型的格式允许嵌套，也可以跨换行。
+const INLINE = new RegExp([
+  /\x00(?<atom>\d+)\x00/.source,
+  /\x01(?<delimiter>\d+):(?<emphasis>bold italic|bold|italic)\x01(?<emphasized>.+?)\x01\k<delimiter>:\/[123]\x01/.source,
+  /\[=(?<mask>.+?)=\]/.source,
+  /~~(?<strikethrough>.+?)~~/.source,
+  /==(?<highlight>.+?)==/.source,
+  /<u>(?<underline>.+?)<\/u>/.source,
+  /\{(?<color>red|yellow|green|blue|purple)\}(?<colored>.+?)\{\/\k<color>\}/.source,
+  /\{bg-(?<bg>yellow|red|grey|olive|blue|pink|cyan)\}(?<background>.+?)\{\/bg-\k<bg>\}/.source,
+].join("|"), "gs");
+
+export function renderRichText(raw: string, resolveMention: (label: string) => MentionTarget): string {
+  if (!/[\\[`*~=<{#\x00\x01-]/.test(raw)) return span("", raw);
+  const atoms: InlineAtom[] = [];
+  return renderInline(pairEmphasis(protectInline(raw, atoms)), [], atoms, resolveMention) || "<span></span>";
+}
+
+function renderInline(source: string, classes: string[], atoms: InlineAtom[], resolveMention: (label: string) => MentionTarget): string {
+  const wrap = (value: string) => textWithTags(classes.join(" "), value.replace(/\x01\d+:(bold italic|bold|italic|\/[123])\x01/g,
+    (_, mark: string) => "*".repeat(mark[0] === "/" ? Number(mark[1]) : EMPHASIS.indexOf(mark))));
+  const nested = (value: string, cls: string) => renderInline(value, [...classes, cls], atoms, resolveMention);
   let html = "";
   let last = 0;
   for (const match of source.matchAll(INLINE)) {
     if (match.index > last) html += wrap(source.slice(last, match.index));
     last = match.index + match[0].length;
-    const styled = CLASSES.findIndex((_, group) => group > 0 && match[group] !== undefined);
-    if (styled === 1) {
-      html += span([...classes, "codespan"].join(" "), match[1]);
-    } else if (styled > 0) {
-      html += nested(match[styled], CLASSES[styled]!);
-    } else if (match[9] !== undefined) {
-      // 外层格式合进 class，与幕布网页加粗关联、链接后保存的一致（如 bold node-mention）
-      const { docId, nodeId, label } = resolveMention(restoreEscapes(match[9]));
-      const dataText = encodeURIComponent(JSON.stringify([{ type: 1, text: label, style: {} }]));
-      html += `<span class="${[...classes, "node-mention"].join(" ")}" id="${randomId()}" spellcheck="false" contenteditable="false" `
-        + `data-doc="${escapeAttr(docId)}" data-node="${escapeAttr(nodeId)}" data-text="${dataText}"><span>${plain(label)}</span></span>`;
-    } else if (match[10] !== undefined) {
-      if (!/^https?:\/\//i.test(match[11])) throw new Error(`链接只支持 http(s) 网址：${restoreEscapes(match[11])}`);
-      html += `<a class="${[...classes, "content-link"].join(" ")}" data-id="${randomId()}" target="_blank" spellcheck="false" rel="noreferrer" `
-        + `href="${escapeAttr(match[11])}"><span class="content-link-text">${plain(match[10])}</span></a>`;
-    } else if (match[12] !== undefined) {
-      html += nested(match[13], `text-color-${match[12]}`);
-    } else {
-      html += nested(match[15], `highlight-${match[14]}`);
-    }
+    const groups = match.groups!;
+    if (groups.atom !== undefined) html += renderAtom(atoms[Number(groups.atom)], classes, resolveMention);
+    else if (groups.emphasis) html += nested(groups.emphasized, groups.emphasis);
+    else if (groups.mask) html += nested(groups.mask, "mask");
+    else if (groups.strikethrough) html += nested(groups.strikethrough, "strikethrough");
+    else if (groups.highlight) html += nested(groups.highlight, "highlight-yellow");
+    else if (groups.underline) html += nested(groups.underline, "underline");
+    else if (groups.color) html += nested(groups.colored, `text-color-${groups.color}`);
+    else html += nested(groups.background, `highlight-${groups.bg}`);
   }
   if (last < source.length) html += wrap(source.slice(last));
   return html;
+}
+
+function renderAtom(atom: InlineAtom, classes: string[], resolveMention: (label: string) => MentionTarget): string {
+  if ("code" in atom) return span([...classes, "codespan"].join(" "), atom.code);
+  if ("literal" in atom) return span(classes.join(" "), atom.literal);
+  if ("mention" in atom) {
+    const { docId, nodeId, label } = resolveMention(atom.mention);
+    const dataText = encodeURIComponent(JSON.stringify([{ type: 1, text: label, style: {} }]));
+    return `<span class="${[...classes, "node-mention"].join(" ")}" id="${randomId()}" spellcheck="false" contenteditable="false" `
+      + `data-doc="${escapeAttr(docId)}" data-node="${escapeAttr(nodeId)}" data-text="${dataText}"><span>${plain(label)}</span></span>`;
+  }
+  if (!/^https?:\/\//i.test(atom.href)) throw new Error(`链接只支持 http(s) 网址：${atom.href}`);
+  return `<a class="${[...classes, "content-link"].join(" ")}" data-id="${randomId()}" target="_blank" spellcheck="false" rel="noreferrer" `
+    + `href="${escapeAttr(atom.href)}"><span class="content-link-text">${plain(atom.label)}</span></a>`;
 }

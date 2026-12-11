@@ -1,0 +1,296 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import type { McpServer } from "@modelcontextprotocol/server";
+import { registerTools } from "../src/tools.ts";
+import type { MubuNode } from "../src/markdown.ts";
+import { readTable } from "../src/table.ts";
+
+type Handler = (args: Record<string, unknown>) => Promise<{ content: { text: string }[] }>;
+const handlers = new Map<string, Handler>();
+registerTools({
+  registerTool(name: string, _definition: unknown, handler: Handler) {
+    handlers.set(name, handler);
+  },
+} as unknown as McpServer);
+
+function stubApi(t: TestContext, route: (path: string, body: Record<string, unknown>) => unknown) {
+  process.env.MUBU_JWT_TOKEN = "offline-test";
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const data = route(new URL(url).pathname, JSON.parse(String(init.body)));
+    return Response.json({ code: 0, data });
+  });
+}
+
+test("目录和最近文档只有在接口返回有效列表时才报告为空", async t => {
+  let data: unknown;
+  stubApi(t, () => data);
+  for (const name of ["mubu_list_docs", "mubu_recent"]) {
+    for (data of [{ other: [{}] }, { documents: [{}] }]) {
+      await assert.rejects(handlers.get(name)!({}), /列表/);
+    }
+    data = { documents: [] };
+    assert.equal((await handlers.get(name)!({})).content[0].text, "空");
+    data = { documents: null, folders: null };
+    assert.equal((await handlers.get(name)!({})).content[0].text, "空");
+    data = { documents: [{ id: 123, name: "数字" }], folders: null };
+    assert.match((await handlers.get(name)!({})).content[0].text, /^📄 123 \| 数字/);
+  }
+});
+
+test("搜索不能把未知响应当作无结果，也不能用缺失的 ID 求交集", async t => {
+  let data: unknown;
+  stubApi(t, () => data);
+  for (data of [{ unexpected: [{}] }, { documents: [{ name: "甲" }] }, { folders: {} }]) {
+    await assert.rejects(handlers.get("mubu_search")!({ query: "甲 乙" }), /搜索结果/);
+  }
+  for (data of [{ documents: [] }, { folders: [] }, { list: [] }, { results: [] }, { documents: [], folders: null }]) {
+    assert.equal((await handlers.get("mubu_search")!({ query: "甲" })).content[0].text, "无结果");
+  }
+});
+
+test("多词搜索包含非相邻匹配，排除只匹配部分词的结果，标题完全匹配排在最前", async (t) => {
+  const documents = [
+    { id: "B", name: "项目年度计划" }, { id: "A", name: "项目 计划" }, { id: "C", name: "项目资料" },
+  ];
+  stubApi(t, (_path, { keywords }) => ({
+    documents: documents.filter(({ name }) => name.includes(String(keywords))),
+    folders: [{ id: "C", name: "计划目录" }].filter(({ name }) => name.includes(String(keywords))),
+  }));
+  const result = await handlers.get("mubu_search")!({ query: "项目 计划" });
+  assert.deepEqual(result.content[0].text.split("\n").map((line) => line.split(" | ")[0]), ["📄 A", "📄 B"]);
+});
+
+test("前两个词无交集时立即停止查询其余词", async (t) => {
+  const calls: unknown[] = [];
+  stubApi(t, (_path, { keywords }) => {
+    calls.push(keywords);
+    return { documents: [{ id: String(keywords), name: String(keywords) }] };
+  });
+  const result = await handlers.get("mubu_search")!({ query: "甲 乙 丙 丁 戊 己" });
+  assert.equal(result.content[0].text, "无结果");
+  assert.deepEqual(calls, ["甲", "乙"]);
+});
+
+test("30 词搜索串行派发，交集为空时立即停止", async (t) => {
+  const words = Array.from({ length: 30 }, (_, index) => `词${index + 1}`);
+  const query = words.join(" ");
+  const calls: string[] = [];
+  let active = 0;
+  let peak = 0;
+  let missing: string | undefined = words[3];
+  process.env.MUBU_JWT_TOKEN = "offline-test";
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { keywords } = JSON.parse(String(init.body)) as { keywords: string };
+    calls.push(keywords);
+    active++;
+    peak = Math.max(peak, active);
+    await Promise.resolve();
+    active--;
+    const documents = keywords === missing ? [] : [{ id: "A", name: query, snippet: keywords }];
+    return Response.json({ code: 0, data: { documents } });
+  });
+  const search = () => handlers.get("mubu_search")!({ query });
+  assert.equal((await search()).content[0].text, "无结果");
+  assert.deepEqual({ count: calls.length, peak }, { count: 4, peak: 1 });
+  assert.deepEqual(calls.splice(0), words.slice(0, 4));
+
+  missing = undefined;
+  peak = 0;
+  assert.equal((await search()).content[0].text, `📄 A | ${query} | 词1`);
+  assert.deepEqual({ count: calls.length, peak }, { count: 30, peak: 1 });
+  assert.deepEqual(calls, words);
+});
+
+test("多词搜索仍检查后续关键词，保留第一个关键词的摘要", async (t) => {
+  const calls: unknown[] = [];
+  stubApi(t, (_path, { keywords }) => {
+    calls.push(keywords);
+    return { documents: [{ id: "A", name: "甲乙丙丁", snippet: String(keywords) },
+      ...(keywords === "丁" ? [] : [{ id: "B", name: "甲乙丙" }])] };
+  });
+  const result = await handlers.get("mubu_search")!({ query: "甲 乙 丙 丁 甲" });
+  assert.equal(result.content[0].text, "📄 A | 甲乙丙丁 | 甲");
+  assert.deepEqual(calls, ["甲", "乙", "丙", "丁"]);
+});
+
+test("需要搜索的后续关键词请求失败时保留错误", async (t) => {
+  stubApi(t, (_path, { keywords }) => {
+    if (keywords === "丁") throw new Error("请求超时");
+    return { documents: [{ id: "A", name: "甲乙丙丁" }] };
+  });
+  await assert.rejects(handlers.get("mubu_search")!({ query: "甲 乙 丙 丁" }), /请求超时/);
+});
+
+test("拒绝负的文档分页偏移量时不请求幕布", async (t) => {
+  const calls: string[] = [];
+  stubApi(t, (path) => {
+    calls.push(path);
+    return { name: "文档", baseVersion: 0 };
+  });
+  await assert.rejects(handlers.get("mubu_get_doc")!({ doc_id: "D", offset: -1 }), /offset 必须是非负整数/);
+  assert.deepEqual(calls, []);
+});
+
+test("批量删除只预检、提交和统计各类型的唯一 ID", async (t) => {
+  const calls: string[] = [];
+  stubApi(t, (path, body) => {
+    calls.push(path);
+    if (path.endsWith("/edit/get")) return { name: "文档" };
+    if (path.endsWith("/list/get")) return { dir: [{ id: "A", deleted: 0 }] };
+    assert.deepEqual(body, { docs: ["A"], folders: ["A"], password: "" });
+    return {};
+  });
+  const result = await handlers.get("mubu_batch_delete")!({ doc_ids: ["A", "A"], folder_ids: ["A", "A"] });
+  assert.equal(result.content[0].text, "已批量删除 2 项");
+  assert.equal(calls.length, 3);
+});
+
+test("根目录和空 ID 不能作改名、移动的源文件夹", async (t) => {
+  const calls: string[] = [];
+  stubApi(t, (path) => { calls.push(path); return {}; });
+  for (const id of ["0", ""]) {
+    await assert.rejects(handlers.get("mubu_rename_folder")!({ folder_id: id, name: "新名称" }));
+    await assert.rejects(handlers.get("mubu_move")!({ type: "folder", id, target_folder_id: "0" }));
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("移动文件夹前拒绝空白目标、自身和下级目录", async (t) => {
+  const moves: unknown[] = [];
+  stubApi(t, (path, body) => {
+    if (path.endsWith("/drag")) {
+      moves.push(body);
+      return {};
+    }
+    if (body.folderId === "B") return { dir: [{ id: "A" }, { id: "中间" }, { id: "B" }] };
+    return { dir: [{ id: body.folderId }] };
+  });
+  const move = (target_folder_id: string) => handlers.get("mubu_move")!({ type: "folder", id: "A", target_folder_id });
+  for (const [target, error] of [["", /不能为空/], ["  ", /不能为空/], ["A", /自身/], ["B", /子目录/]] as const) {
+    await assert.rejects(move(target), error);
+  }
+  assert.deepEqual(moves, []);
+});
+
+test("移动对象的源检查失败时不查询目标目录", async (t) => {
+  const calls: unknown[] = [];
+  stubApi(t, (_path, { folderId }) => {
+    calls.push(folderId);
+    return { dir: [] };
+  });
+  await assert.rejects(handlers.get("mubu_move")!({ type: "folder", id: "A", target_folder_id: "B" }), /找不到文件夹 A/);
+  assert.deepEqual(calls, ["A"]);
+});
+
+test("文件夹可以移动到根目录或其他分支的目录", async (t) => {
+  const targets: unknown[] = [];
+  stubApi(t, (path, body) => {
+    if (path.endsWith("/drag")) {
+      targets.push(body.folderId);
+      return {};
+    }
+    return { dir: [{ id: body.folderId }] };
+  });
+  for (const target_folder_id of ["0", "C"]) {
+    await handlers.get("mubu_move")!({ type: "folder", id: "A", target_folder_id });
+  }
+  assert.deepEqual(targets, ["0", "C"]);
+});
+
+test("混入根目录的批量删除不能向幕布提交任何删除请求", async (t) => {
+  const calls: string[] = [];
+  stubApi(t, (path) => { calls.push(path); return { name: "保留的文档" }; });
+  await assert.rejects(handlers.get("mubu_batch_delete")!({ doc_ids: ["D"], folder_ids: ["0"] }), /根目录/);
+  assert.ok(!calls.includes("/v3/api/list/batch_delete"));
+});
+
+test("初始 Markdown 中的非法日期、链接、本地关联和损坏图片在创建前报错", async (t) => {
+  const calls: string[] = [];
+  stubApi(t, (path) => {
+    calls.push(path);
+    if (path.endsWith("/info")) return { id: "M" };
+    if (path.endsWith("/create_doc")) return { id: "D" };
+    return { baseVersion: 0, definition: {} };
+  });
+  const examples: [string, RegExp][] = [
+    ["- 计划\n  - {due:2026-02-30} 提交", /日期不存在/],
+    ["- 资料\n  > [附件](ftp://example.org/file)", /链接只支持/],
+    ["- 参见 [[缺少的节点]]", /找不到关联目标/],
+    ["- 重名\n- 重名\n- 参见 [[重名]]", /同名/],
+    ["- ![图](/dev/null)", /图片/],
+  ];
+  for (const [content, message] of examples) {
+    await assert.rejects(handlers.get("mubu_create_doc")!({ name: "测试", content_format: "markdown", content }), message);
+    assert.ok(!calls.some((path) => path.endsWith("/create_doc")), "非法正文不能留下空文档");
+  }
+});
+
+test("新建、整表修改和读取使用原生表格，纯文本追加不转换", async t => {
+  const nodes: MubuNode[] = [];
+  stubApi(t, (path, body) => {
+    if (path.endsWith("/info")) return { id: "M" };
+    if (path.endsWith("/create_doc")) return { id: "D" };
+    if (path.endsWith("/edit/get")) return { name: "记录", baseVersion: nodes.length, definition: { nodes } };
+    if (path.endsWith("/events")) {
+      const [event] = body.events as [{ created?: { node: MubuNode }[]; updated?: { updated: MubuNode }[] }];
+      if (event.created) nodes.push(...event.created.map(entry => entry.node));
+      if (event.updated) Object.assign(nodes[0], event.updated[0].updated);
+      return {};
+    }
+    assert.fail("单元格不可触发上传或外部关联请求 " + path);
+  });
+  const content = "| 路段 | 说明 |\n| --- | --- |\n| 木栈道 | ![图](/tmp/未上传.png) |";
+  await handlers.get("mubu_create_doc")!({ name: "记录", content_format: "markdown", content });
+  assert.equal(nodes.length, 1);
+  assert.deepEqual(readTable(nodes[0].text), [["路段", "说明"], ["木栈道", "![图](/tmp/未上传.png)"]]);
+  const target = "id:" + nodes[0].id;
+  const text = content.replace("![图](/tmp/未上传.png)", "[[other#节点]]");
+  await handlers.get("mubu_update_node")!({ doc_id: "D", target, text });
+  assert.equal(readTable(nodes[0].text)?.[1][1], "[[other#节点]]");
+  const result = await handlers.get("mubu_get_doc")!({ doc_id: "D" });
+  assert.ok(result.content[0].text.includes(text));
+  await handlers.get("mubu_update_node")!({ doc_id: "D", target, text: "{h2} [ ] " + text });
+  assert.equal(readTable(nodes[0].text)?.[1][1], "[[other#节点]]");
+  assert.equal(nodes[0].taskStatus, 1);
+  assert.equal(nodes[0].heading, 2);
+  const paragraph = "第一段\n\n| 甲 |\n| --- |\n| 乙 | 丙 |";
+  await handlers.get("mubu_update_node")!({ doc_id: "D", target, text: paragraph });
+  assert.equal(nodes[0].text, "<span>" + paragraph + "</span>");
+  await handlers.get("mubu_write_doc")!({ doc_id: "D", text: content });
+  assert.equal(nodes[1].text, "<span>" + content + "</span>");
+});
+
+test("从创建到修改、读取：描述里的本地图片保留说明和路径，网络图片仍是链接", async (t) => {
+  let version = 0;
+  const nodes: MubuNode[] = [];
+  stubApi(t, (path, body) => {
+    switch (path) {
+      case "/v3/api/user/info": return { id: "M" };
+      case "/v3/api/list/create_doc": return { id: "D" };
+      case "/v3/api/document/edit/get": return { name: "说明", baseVersion: version, definition: { nodes } };
+      case "/v3/api/colla/events": {
+        const [event] = body.events as [{ created?: { node: MubuNode }[]; updated?: { updated: MubuNode }[] }];
+        if (event.created) nodes.push(...event.created.map((entry) => entry.node));
+        if (event.updated) Object.assign(nodes[0], event.updated[0].updated);
+        version++;
+        return {};
+      }
+      default: assert.fail(`出现意外请求 ${path}`);
+    }
+  });
+  await handlers.get("mubu_create_doc")!({
+    name: "说明", content_format: "markdown",
+    content: "- 见 [[附录]]\n  > ![草图](/未创建的文件.png)\n- 附录",
+  });
+  assert.ok(nodes[0].text?.includes(`data-node="${nodes[1].id}"`));
+  assert.match(nodes[0].note!, /草图.*\/未创建的文件\.png/);
+  assert.doesNotMatch(nodes[0].note!, /<a\b/);
+  await handlers.get("mubu_update_node")!({
+    doc_id: "D", target: `id:${nodes[0].id}`, text: "定稿",
+    note: "![图](~/最终图.png) 和 ![网页](https://example.org/figure.png)",
+  });
+  assert.match(nodes[0].note!, /图.*~\/最终图\.png/);
+  assert.match(nodes[0].note!, /href="https:\/\/example\.org\/figure\.png"/);
+  const read = await handlers.get("mubu_get_doc")!({ doc_id: "D" });
+  assert.match(read.content[0].text, /定稿\n  > .*最终图\.png.*\[网页\]\(https:\/\/example\.org\/figure\.png\)/);
+});

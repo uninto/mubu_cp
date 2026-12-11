@@ -1,20 +1,82 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { docToMarkdown, htmlToRich, htmlToText, IMAGE_HOST, markdownToOutline, richOutline } from "../src/markdown.ts";
+import { docToMarkdown, htmlToRich, htmlToText, IMAGE_HOST, markdownToOutline, richOutline, splitImages } from "../src/markdown.ts";
 import { imageSize } from "../src/images.ts";
+import { renderTable } from "../src/table.ts";
 import { renderRichText } from "../src/rich.ts";
 import { findNode, mentionResolver, outlineNodes, type DocumentData } from "../src/mubu-client.ts";
 
 // 节点 HTML 取自幕布网页编辑器实际保存的数据
 const MENTION = '<span>建立关联 </span><span class="node-mention" id="DnUy2XWhjR" spellcheck="false" contenteditable="false" '
   + 'data-doc="43hPdWl_GC7" data-node="8AdJG1VGVR" data-text="%5B%5D"><span>标题一</span></span><span></span>';
+
+test("链接网址和关联文字内的图片示例不能触发附件读取", () => {
+  for (const text of ["[文档](https://example.org/![图](/tmp/a.png))", "[[说明 ![图](/tmp/a.png)]]"]) {
+    assert.deepEqual(splitImages(text), { text, images: [] });
+    assert.deepEqual(splitImages(text + " ![真图](/tmp/b.png)"), { text, images: ["/tmp/b.png"] });
+  }
+});
+
+test("不支持的表格明确提示，其他节点仍能读取和按正文定位", () => {
+  const nodes = [{ id: "A", text: "目标" }, { id: "B", text: '<div class="table-container"></div>' }];
+  const md = docToMarkdown("T", nodes, { includeIds: true });
+  assert.match(md, /目标 <!-- id:A -->/);
+  assert.match(md, /表格.*无法.*id:B/);
+  assert.equal(findNode(nodes, "目标").node.id, "A");
+  assert.equal(mentionResolver("D", nodes, [])("目标").nodeId, "A");
+  assert.equal(mentionResolver("D", [], [], new Map([["R", nodes]]))("R#目标").nodeId, "A");
+  assert.equal(findNode(nodes, "## 目标 <!-- id:A -->").node.id, "A");
+  assert.throws(() => findNode(nodes, "## 过期 <!-- id:A -->"), /不一致/);
+});
+
+test("无法转换的表格前后仍保留所有顶层节点", () => {
+  const nodes = [{ text: "前文" }, { text: '<div class="table-container"></div>' }, { text: renderTable([["末表"]]) }];
+  const top = markdownToOutline(docToMarkdown("T", nodes))[0].children;
+  assert.deepEqual(top.map(node => node.table?.[0][0] ?? node.text.slice(0, 1)), ["前", "⚠", "末表"]);
+});
+
+test("附件网址中的单侧括号可从普通节点和表格原样写回", () => {
+  const images = ["a(b.png", "c).png"].map(uri => ({ id: uri, uri, ow: 1, oh: 1 }));
+  for (const text of ["正文", renderTable([["表头"], ["正文"]])]) {
+    const md = docToMarkdown("T", [{ text, images }]);
+    assert.deepEqual(richOutline(markdownToOutline(md))[0].children?.[0].images, images.map(image => IMAGE_HOST + image.uri));
+  }
+});
+
+test("表格中分属两列的反引号不能吞掉列分隔符", () => {
+  const rows = [["`x", "y`"], ["\\`", "``"]];
+  assert.deepEqual(markdownToOutline(htmlToRich(renderTable(rows)))[0].table, rows);
+});
+
+test("表格导出后保留节点标记与附件，单元格中的图片仍是文字", () => {
+  for (const rows of [[["标题"]], [["标题"], ["![图](/tmp/a.png)"]]]) {
+    const node = { id: "A", text: renderTable(rows), images: [{ id: "I", uri: "a.png", ow: 1, oh: 1 }] };
+    for (const flags of [{}, { heading: 2, emoji: "🌱", taskStatus: 1 }]) {
+      const md = docToMarkdown("标题", [{ text: "前文" }, { ...node, ...flags }], { includeIds: true });
+      const item = richOutline(markdownToOutline(md))[0].children?.[1];
+      assert.deepEqual(item?.table, rows);
+      assert.deepEqual(item?.images, [IMAGE_HOST + "a.png"]);
+    }
+  }
+});
+
+test("网页表格导出后仍能定位并写回，保留空白、换行、实体和转义", () => {
+  const rows = [["名称", "说明"], ["&lt;", "  1  "], ["茶 & 水", "早\n晚"], ["\\|", "<br>"]];
+  const nodes = [{ text: "路线", children: [{ id: "T", text: renderTable(rows) }] }];
+  for (const includeIds of [false, true]) {
+    const md = docToMarkdown("T", nodes, { includeIds });
+    const table = md.slice(md.indexOf("|")).trim();
+    assert.equal(findNode(nodes, table).node.id, "T");
+    assert.deepEqual(markdownToOutline(md)[0].children[0].children[0].table, rows);
+  }
+});
 const LINK = '<span>链接 </span><a class="content-link" data-id="XrOPNx25eT" target="_blank" spellcheck="false" '
   + 'rel="noreferrer" href="https://shopify.dev/?a=1&amp;b=2"><span class="content-link-text">Shopify</span></a>';
 
 test("htmlToRich 把幕布格式还原成写入语法", () => {
   assert.equal(
     htmlToRich('<span>a </span><span class="bold">粗</span><span class="mask">空</span><span class="codespan">&lt;b&gt;</span>'),
-    "a **粗**[=空=]`\\<b>`",
+    "a **粗**[=空=]`<b>`",
   );
   assert.equal(htmlToRich('<span class="highlight-yellow">黄</span><span class="highlight-red">红底</span><span class="text-color-blue">蓝</span>'),
     "==黄=={bg-red}红底{/bg-red}{blue}蓝{/blue}");
@@ -27,6 +89,47 @@ test("写入语法经 renderRichText 再 htmlToRich 能原样读回", () => {
   const source = "a **粗** *斜* ~~删~~ `码` [=空=] <u>下</u> ==亮== {bg-cyan}青底{/bg-cyan} {red}红{/red} [链](https://x.com) [[目标]]";
   const html = renderRichText(source, (label) => ({ docId: "D", nodeId: "N", label }));
   assert.equal(htmlToRich(html), source);
+});
+
+test("富文本读取保留段落间换行与行内代码中的字面文本", () => {
+  const html = '<p><span class="bold">第一段</span></p> <p>第二段</p>';
+  assert.equal(htmlToRich(html), "**第一段**\n第二段");
+  const code = '<span class="bold codespan">`/\\./`</span>';
+  assert.equal(renderRichText(htmlToRich(code), () => assert.fail("没有关联")), code);
+  const adjacent = '<span class="codespan">甲</span><span class="codespan">`乙`</span>';
+  assert.equal(renderRichText(htmlToRich(adjacent), () => assert.fail("没有关联")),
+    '<span class="codespan">甲`乙`</span>');
+  const solo = '<span class="codespan">甲 `` 乙</span>';
+  const [item] = richOutline(markdownToOutline("## " + htmlToRich(solo)));
+  assert.equal(item.rich, true);
+  assert.equal(renderRichText(item.text, () => assert.fail("没有关联")), solo);
+});
+
+test("链接读出再写回保留配对和转义括号", () => {
+  const noMention = () => assert.fail("没有关联");
+  for (const path of ["Function_(math)", "single)"]) {
+    const href = "https://example.org/" + path;
+    const html = '<a class="content-link" href="' + href + '">项目[2]</a>';
+    const rewritten = renderRichText(htmlToRich(html), noMention);
+    assert.match(rewritten, /class="content-link"/);
+    assert.equal(rewritten.match(/\bhref="([^"]*)"/)?.[1], href);
+    assert.equal(htmlToText(rewritten), "项目[2]");
+  }
+});
+
+test("字面图片示例保持原文，描述里的本地图片显示路径", () => {
+  const literal = '`![示例](/tmp/x.png)` 或 \\![截图](/tmp/y.png)';
+  const [item] = richOutline(markdownToOutline("- " + literal + "\n  > ![**说明**](/tmp/#x*\\).png) ![网页](https://example.com/x.png)"));
+  assert.equal(item.images, undefined);
+  assert.equal(item.text, literal);
+  const noMention = () => assert.fail("没有关联");
+  assert.equal(htmlToText(renderRichText(item.text, noMention)), "![示例](/tmp/x.png) 或 ![截图](/tmp/y.png)");
+  const note = renderRichText(item.note!, noMention);
+  assert.equal(htmlToText(note), "**说明**（/tmp/#x*).png） 网页");
+  assert.match(note, /href="https:\/\/example\.com\/x\.png"/);
+  assert.doesNotMatch(note, /class="tag"/);
+  const [invalid] = richOutline(markdownToOutline("![外部](ftp://example.com/x.png)"));
+  assert.throws(() => renderRichText(invalid.text, noMention), /链接只支持 http\(s\)/);
 });
 
 test("字面格式符号用反斜杠转义，写入后显示原字符，读回带转义", () => {
@@ -106,12 +209,12 @@ test("接口返回的文档没有大纲时明确报错，不当成空文档", ()
   }
 });
 
-test("图片：本地路径和幕布图片挂到节点，外部网址和描述里的图片转链接；get_doc 读出能写回", () => {
+test("节点图片附件可读写，外部图片转链接，描述保留本地路径", () => {
   const cdn = `${IMAGE_HOST}document_image/a.png`;
   const [item] = richOutline(markdownToOutline(`- 看图 ![图](/tmp/x.png) ![](${cdn}) ![外](https://e.com/b.png)\n  > 描述 ![d](/tmp/y.png)`));
   assert.equal(item.text, "看图 [外](https://e.com/b.png)");
   assert.deepEqual(item.images, ["/tmp/x.png", cdn]);
-  assert.equal(item.note, "描述 [d](/tmp/y.png)");
+  assert.equal(item.note, "描述 d（/tmp/y.png）");
   // 读：图片接在文字后面；只有图片的节点也要输出
   const nodes = [
     { id: "a", text: "<span>有图</span>", images: [{ id: "i", uri: "document_image/a.png", ow: 1, oh: 1 }] },
@@ -127,18 +230,17 @@ test("图片：本地路径和幕布图片挂到节点，外部网址和描述�
   assert.equal(findNode(nodes, `有图 ![image](${cdn})`).node.id, "a");
 });
 
-test("imageSize 从 PNG、GIF、JPEG 文件头读宽高，其他格式报错", () => {
+test("imageSize 拒绝截断的 PNG、GIF、JPEG 和不支持的 WebP", () => {
   const png = new Uint8Array(24);
   png.set([0x89, 0x50, 0x4e, 0x47]);
   new DataView(png.buffer).setUint32(16, 40);
   new DataView(png.buffer).setUint32(20, 24);
-  assert.deepEqual(imageSize(png), { ow: 40, oh: 24 });
   const gif = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 30, 0, 20, 0]);
-  assert.deepEqual(imageSize(gif), { ow: 30, oh: 20 });
-  // FFD8，一个 APP0 段（长度 4），然后 SOF0：长度、精度、高 16、宽 32
   const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0, 16, 0, 32, 3]);
-  assert.deepEqual(imageSize(jpeg), { ow: 32, oh: 16 });
-  assert.throws(() => imageSize(new TextEncoder().encode("RIFF0000WEBPVP8 ")), /只支持 PNG、JPEG、GIF/);
+  const webp = new TextEncoder().encode("RIFF0000WEBPVP8 ");
+  for (const bytes of [png, gif, jpeg, webp]) {
+    assert.throws(() => imageSize(bytes), /只支持 PNG、JPEG、GIF/);
+  }
 });
 
 test("描述按正文同样的格式语法读出", () => {
@@ -187,7 +289,7 @@ test("重名节点可以按 ID 定位：get_doc 带 ID 输出，target 写 id:XX
   assert.throws(() => findNode(nodes, "id:NOPE"), /找不到 ID 为 NOPE 的节点/);
 });
 
-test("Markdown 引用转描述、表格每行一个节点、图片转链接，get_doc 输出能原样写回", () => {
+test("Markdown 引用转描述、表格整体为一个节点、图片转链接，get_doc 输出能原样写回", () => {
   const md = [
     "> 独立引用",
     "",
@@ -197,8 +299,7 @@ test("Markdown 引用转描述、表格每行一个节点、图片转链接，ge
   ].join("\n");
   assert.deepEqual(richOutline(markdownToOutline(md)).map(({ text, note, children }) => ({ text, note, kids: children?.map((c) => [c.text, c.note]) })), [
     { text: "独立引用", note: undefined, kids: [] },
-    { text: "术语：Section ｜ Vue：页面组件", note: undefined, kids: [] },
-    { text: "术语：Block ｜ Vue：子组件", note: undefined, kids: [] },
+    { text: "| 术语 | Vue |\n| --- | --- |\n| Section | 页面组件 |\n| Block | 子组件 |", note: undefined, kids: [] },
     { text: "[架构图](https://x.com/a.png) 和 [图片](https://x.com/b.png)", note: undefined, kids: [] },
     { text: "周计划", note: "每周日复盘\n第二行", kids: [["[ ] 学 Liquid", "**重点**：过滤器"]] },
   ]);
@@ -225,6 +326,33 @@ test("标签读出为 #文字，普通 # 带反斜杠，读出后原样写回", 
   assert.equal(htmlToRich(plain), "C\\# 与 \\#不是标签");
   assert.equal(renderRichText(htmlToRich(plain), noMention), plain);
   assert.equal(findNode([{ id: "T", text: tags }], "#测试 #标签").node.id, "T");
+});
+
+test("写回相邻标签和正文时保留各自范围", () => {
+  const noMention = () => assert.fail("没有关联");
+  for (const html of [
+    '<span class="tag">#foo</span><span>tail</span>',
+    '<span>pre</span><span class="tag">#foo</span>',
+    '<span class="tag">#甲</span><span class="tag">#乙</span>',
+    '<span class="bold tag">#foo</span><span class="bold">tail</span>',
+  ]) {
+    assert.equal(renderRichText(htmlToRich(html), noMention), html);
+  }
+});
+
+test("含右方括号的关联目标读出后仍能写回", () => {
+  for (const docId of ["D", "another"]) {
+    for (const label of ["foo]]bar", "foo]", "foo\\]]"]) {
+      const html = '<span class="node-mention" data-doc="D"><span>' + label + '</span></span>';
+      const source = htmlToRich(html, docId);
+      const saved = renderRichText(source, (wanted) => {
+        assert.equal(wanted, (docId === "D" ? "" : "D#") + label);
+        return { docId: "D", nodeId: "N", label };
+      });
+      assert.match(saved, /data-node="N"/);
+      assert.equal(htmlToText(saved), label);
+    }
+  }
 });
 
 test("findNode 按纯文字或带格式的写法定位唯一节点，并给出路径", () => {

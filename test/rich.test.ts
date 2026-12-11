@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRichPrefix, renderRichText } from "../src/rich.ts";
-import { markdownToOutline, richOutline } from "../src/markdown.ts";
+import { inlineCodeSpans, parseRichPrefix, renderRichText } from "../src/rich.ts";
+import { htmlToRich, markdownToOutline, richOutline, splitImages } from "../src/markdown.ts";
 
 test("Markdown 写入的节点启用格式，代码块保持原样", () => {
   const [code, item] = richOutline(markdownToOutline("```\n**x**\n```\n- **y**"));
@@ -38,6 +38,7 @@ test("链接只接受 http(s)，并转义属性", () => {
 
 test("普通文字转义 HTML，换行保留为 \\n（幕布网页会丢掉 <br>）", () => {
   assert.equal(renderRichText("<b>&\r\n第二行", noMention), "<span>&lt;b&gt;&amp;\n第二行</span>");
+  assert.equal(renderRichText("海岸 🌅 & 山顶 > 路标\r\n第二行", noMention), "<span>海岸 🌅 &amp; 山顶 &gt; 路标\n第二行</span>");
 });
 
 test("关联按目标节点生成 node-mention", () => {
@@ -63,6 +64,57 @@ test("#标签按幕布网页的规则识别成 class=\"tag\"", () => {
 
 test("没有格式语法时与纯文本写法一致", () => {
   assert.equal(renderRichText("普通 * 星号", noMention), "<span>普通 * 星号</span>");
+});
+
+test("粗体和斜体在互相嵌套时保留两层格式", () => {
+  assert.equal(renderRichText("*甲 **乙** 丙*", noMention),
+    '<span class="italic">甲 </span><span class="italic bold">乙</span><span class="italic"> 丙</span>');
+  assert.equal(renderRichText("**甲 *乙***", noMention),
+    '<span class="bold">甲 </span><span class="bold italic">乙</span>');
+  assert.equal(renderRichText("***甲**乙* *甲**乙***", noMention),
+    '<span class="italic bold">甲</span><span class="italic">乙</span><span> </span>'
+      + '<span class="italic">甲</span><span class="italic bold">乙</span>');
+});
+
+test("粗斜体内以空白包围的双星号保留为文字", () => {
+  assert.equal(renderRichText("***x ** y***", noMention), '<span class="bold italic">x ** y</span>');
+});
+
+test("兼容相邻的斜体标记，也能识别斜体里的粗体", () => {
+  assert.equal(renderRichText("*斜**斜*", noMention), '<span class="italic">斜</span><span class="italic">斜</span>');
+  assert.equal(renderRichText("*甲**乙**丙*", noMention),
+    '<span class="italic">甲</span><span class="italic bold">乙</span><span class="italic">丙</span>');
+});
+
+test("行内代码保留反斜杠和较短的反引号串", () => {
+  assert.equal(renderRichText("**`` `a\\.**b` ``**", noMention), '<span class="bold codespan">`a\\.**b`</span>');
+  assert.equal(renderRichText("`/\\./`", noMention), '<span class="codespan">/\\./</span>');
+  assert.equal(renderRichText("\\`字面`", noMention), "<span>`字面`</span>");
+});
+
+test("网址里的反引号不能让后续代码示例变成图片附件", () => {
+  const input = '<a href="https://example.com/`x">链接</a><span> </span><span class="codespan">![](/tmp/a.png)</span>';
+  const markdown = htmlToRich(input);
+  const { text, images } = splitImages(markdown);
+  assert.deepEqual(images, []);
+  assert.match(renderRichText(text, noMention), /href="https:\/\/example\.com\/`x"[\s\S]*<span class="codespan">!\[\]\(\/tmp\/a\.png\)<\/span>$/);
+  const linkedExample = "`[链接](https://example.com/x) ![](/tmp/a.png)`";
+  assert.deepEqual(splitImages(linkedExample), { text: linkedExample, images: [] });
+});
+
+test("收集合法链接、图片和关联的范围，跳过代码里的示例", () => {
+  const links = ["[链](https://example.com/![图](/tmp/a.png))", "[[示例 ![图](/tmp/a.png)]]", "![](/tmp/b.png)", "\\![](/tmp/c.png)"];
+  for (const source of [links.join(" "), "`[代码](https://example.com)` " + links.join(" ")]) {
+    const ranges: { start: number; end: number }[] = [];
+    inlineCodeSpans(source, ranges);
+    assert.deepEqual(ranges.map(({ start, end }) => source.slice(start, end)), links);
+  }
+});
+
+test("链接保留任意层配对的括号，转义图片仍是普通文字", () => {
+  const html = renderRichText("**[条目](https://example.org/wiki/a_(b_(c)))**", noMention);
+  assert.match(html, /^<a class="bold content-link"[^>]*href="https:\/\/example\.org\/wiki\/a_\(b_\(c\)\)"[^>]*><span class="content-link-text">条目<\/span><\/a>$/);
+  assert.equal(renderRichText("\\![图](/tmp/a.png)", noMention), "<span>![图](/tmp/a.png)</span>");
 });
 
 test("开头的标记转成标题、图标、待办，顺序不限", () => {

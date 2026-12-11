@@ -3,18 +3,18 @@ import assert from "node:assert/strict";
 import { apiPost, ensureDeletable, ensureFolder, listFolder, readDocument } from "../src/mubu-client.ts";
 
 // 用替身 fetch 返回幕布的响应体，不访问网络
-function stubFetch(body: object) {
+function stubFetch(body: object, status = 200) {
   const original = globalThis.fetch;
   process.env.MUBU_JWT_TOKEN ||= "test-token";
-  globalThis.fetch = (async () => new Response(JSON.stringify(body))) as typeof fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify(body), { status })) as typeof fetch;
   return () => { globalThis.fetch = original; };
 }
 
 test("读取已删除或不存在的文档（幕布实测返回 code 16）时说明原因，不只给错误码", async () => {
-  const restore = stubFetch({ code: 16, msg: "12345:abcDEF" });
+  const restore = stubFetch({ code: 16, msg: "12345:docauth3" });
   try {
-    await assert.rejects(readDocument("abcDEF"), (error: Error) => {
-      assert.match(error.message, /找不到文档 abcDEF/);
+    await assert.rejects(readDocument("docauth3"), (error: Error) => {
+      assert.match(error.message, /找不到文档 docauth3/);
       assert.match(error.message, /已删除/);
       assert.match(error.message, /code=16/);
       return true;
@@ -81,6 +81,46 @@ test("其他接口错误仍带上幕布的错误码和原始信息", async () =>
   const restore = stubFetch({ code: 5, msg: "参数错误" });
   try {
     await assert.rejects(apiPost("/v3/api/list/get"), /API 错误 code=5: 参数错误/);
+  } finally {
+    restore();
+  }
+});
+
+test("批量删除预检超时逐项标注对象 ID", async () => {
+  const { restore } = stubRoutes(() => { throw new Error("请求超时"); });
+  try {
+    await assert.rejects(ensureDeletable(["a"], ["b"]), (error: Error) => {
+      assert.match(error.message, /未删除任何一项/);
+      assert.match(error.message, /文档 a：请求超时/);
+      assert.match(error.message, /文件夹 b：请求超时/);
+      return true;
+    });
+  } finally {
+    restore();
+  }
+});
+
+test("HTTP 错误不能凭业务码 0 当成成功", async () => {
+  const restore = stubFetch({ code: 0, data: { id: "f" } }, 503);
+  try {
+    await assert.rejects(apiPost("/v3/api/list/create_folder"), /HTTP 503/);
+  } finally {
+    restore();
+  }
+});
+
+test("批量删除前拒绝无效文档数据、根目录和空文件夹 ID", async () => {
+  const { calls, restore } = stubRoutes((_, body) => ({ code: 0, data: body.docId === "missing" ? null : { definition: "[]" } }));
+  try {
+    await assert.rejects(ensureDeletable(["missing", "malformed"], ["0", ""]), (error: Error) => {
+      assert.match(error.message, /未删除任何一项/);
+      assert.match(error.message, /missing/);
+      assert.match(error.message, /malformed/);
+      assert.match(error.message, /根目录/);
+      assert.match(error.message, /空文件夹 ID/);
+      return true;
+    });
+    assert.deepEqual(calls, ["/v3/api/document/edit/get", "/v3/api/document/edit/get"]);
   } finally {
     restore();
   }

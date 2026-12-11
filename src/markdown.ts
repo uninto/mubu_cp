@@ -1,8 +1,11 @@
 // 幕布大纲与 Markdown 的双向转换
+import { inlineCodeSpans, inlineLinkDestination, parseRichPrefix, tagBoundary, unescapeMarkdown } from "./rich.ts";
+import { isTable, readTable, TableError } from "./table.ts";
 
 /** 待写入幕布的大纲节点（纯文本，写入时再转成幕布的 HTML） */
 export interface OutlineItem {
   text: string;
+  table?: string[][];
   note?: string;
   /** 为 true 时按 rich.ts 的格式语法转换，否则原样写入 */
   rich?: boolean;
@@ -14,32 +17,80 @@ export interface OutlineItem {
 /** 幕布图片的 CDN，节点 images[].uri 接在后面 */
 export const IMAGE_HOST = "https://document-image.imubu.com/";
 
-// shortcut: 路径里不能有空格和右括号，需要时再支持 <路径> 写法
-const IMAGE = /([ \t]*)!\[([^\]]*)\]\(([^)\s]+)\)/g;
-// 本地路径（/ 或 ~ 开头）和幕布自己的图片能挂到节点上
-const isAttachable = (src: string) => /^[/~]/.test(src) || src.startsWith(IMAGE_HOST);
+const IMAGE = /([ \t]*)!\[((?:\\.|[^\]\\])*)\]\(/g;
+const isLocalImage = (src: string) => /^(?:\/(?!\/)|~\/)/.test(src);
 
-/** 拆出能挂到节点上的图片；外部网址的图片（以及 attach 为 false 时的全部图片）转成链接 */
+/** 拆出节点附件；网页图片转链接，描述里的本地图片保留说明和路径 */
 export function splitImages(value: string, attach = true): { text: string; images: string[] } {
   const images: string[] = [];
-  // 挂到节点上的图片连同前面的空白一起去掉
-  const text = value.replace(IMAGE, (_, space: string, alt: string, src: string) => {
-    if (attach && isAttachable(src)) {
-      images.push(src);
-      return "";
+  if (!value.includes("![")) return { text: value, images };
+  const links: { start: number; end: number }[] = [];
+  const codeSpans = inlineCodeSpans(value, links);
+  let linkIndex = 0;
+  let codeIndex = 0;
+  let offset = 0;
+  let text = "";
+  for (const match of value.matchAll(IMAGE)) {
+    if (match.index < offset) continue;
+    const [syntax, space, alt] = match;
+    const bang = match.index + space.length;
+    while (linkIndex < links.length && links[linkIndex].end <= bang) linkIndex++;
+    if (links[linkIndex]?.start < bang) continue;
+    while (codeIndex < codeSpans.length && codeSpans[codeIndex].end <= bang) codeIndex++;
+    const code = codeSpans[codeIndex];
+    if (code && code.start <= bang) continue;
+    let start = bang;
+    while (start > 0 && value[start - 1] === "\\") start--;
+    if ((bang - start) % 2 === 1) continue;
+    const destination = inlineLinkDestination(value, match.index + syntax.length);
+    if (!destination) continue;
+    const { href, end } = destination;
+    text += value.slice(offset, match.index);
+    if (attach && (isLocalImage(href) || href.startsWith(IMAGE_HOST))) {
+      images.push(unescapeMarkdown(href));
+    } else if (!attach && isLocalImage(href)) {
+      text += space + escapeRich(unescapeMarkdown(alt || "图片")) + "（" + escapeRich(unescapeMarkdown(href)) + "）";
+    } else {
+      text += space + "[" + (alt || "图片") + "](" + href + ")";
     }
-    return `${space}[${alt || "图片"}](${src})`;
-  });
-  return { text, images };
+    offset = end;
+  }
+  return { text: text + value.slice(offset), images };
 }
 
-/** Markdown 写入的节点启用格式语法；代码块原样保留；描述里不能放图片，转成链接 */
+const FENCED_CODE = /^(`{3,})[^`\r\n]*(?:\r\n?|\n|$)|^(~{3,})/;
+
+// 多行行内代码也可能使用三个以上反引号。独占一行的结束围栏优先，防止解析代码里的附件。
+function inlineCodeEnding(lines: string[], start: number, marker: string, prefix: string): boolean {
+  let found = false;
+  let width = 0;
+  for (let i = start; i < lines.length; i += 2) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (trimmed.startsWith(marker) && /^`+$/.test(trimmed)) return false;
+    if (!line.startsWith(prefix)) break;
+    if (found) continue;
+    for (const run of line.matchAll(/`+/g)) {
+      if (run[0] === marker) {
+        // 只接受 joinPieces 导出的宽度，避免把未闭合围栏中的示例当成行内代码。
+        if (width + 1 !== marker.length || !/\S/.test(line.slice(0, run.index))) return false;
+        found = true;
+        break;
+      }
+      width = Math.max(width, run[0].length);
+    }
+  }
+  return found;
+}
+
+/** Markdown 写入的节点启用格式语法，代码块原样保留 */
 export function richOutline(nodes: ParsedNode[]): OutlineItem[] {
-  return nodes.map(({ text, note, children }) => {
-    const rich = !/^[ \t]*(?:`{3,}|~{3,})/.test(text);
-    const split = rich ? splitImages(text) : { text, images: [] };
+  return nodes.map(({ text, note, children, inlineCode, table, images }) => {
+    const rich = inlineCode === true || !FENCED_CODE.test(text.trimStart());
+    const split = rich && !table ? splitImages(text) : { text, images: images ?? [] };
     return {
       text: split.text,
+      ...(table && { table }),
       ...(note === undefined ? {} : { note: splitImages(note, false).text }),
       rich,
       ...(split.images.length ? { images: split.images } : {}),
@@ -79,6 +130,8 @@ const ENTITIES: Record<string, string> = { nbsp: " ", lt: "<", gt: ">", amp: "&"
 
 export function htmlToText(html: string | undefined): string {
   if (!html) return "";
+  const rows = readTable(html);
+  if (rows) return rows.map(row => row.join("\t")).join("\n");
   return html
     // 幕布公式：LaTeX 以 URL 编码存在 data-raw，可见内容只是零宽空格
     .replace(/<span[^>]*\bformula\b[^>]*\bdata-raw="([^"]*)"[^>]*>.*?<\/span>/gi, (_, raw: string) => {
@@ -101,7 +154,6 @@ export function htmlToText(html: string | undefined): string {
 
 // 幕布 class -> 写入语法（rich.ts）的左右标记；一个 span 有多个 class 时按顺序由外向内包裹
 const MARKS: Record<string, [string, string]> = {
-  codespan: ["`", "`"],
   mask: ["[=", "=]"],
   bold: ["**", "**"],
   italic: ["*", "*"],
@@ -125,32 +177,50 @@ const TOP_LEVEL = /<a\b[^>]*>[\s\S]*?<\/a>|<span\b[^>]*>(?:<span\b[^>]*>[\s\S]*?
 const escapeRich = (value: string) => value.replace(/[\\`*~=[{<#]/g, "\\$&");
 
 /** 带格式的片段：marks 由外向内；纯字符串是不带格式的文字 */
-type Piece = { marks: [string, string][]; body: string } | string;
+type Piece = { marks: [string, string][]; body: string; code?: true; tag?: boolean } | string;
+
+function markdownUrl(href: string): string {
+  const destination = inlineLinkDestination(href + ")", 0);
+  return href.includes("\\") || destination?.end !== href.length + 1 ? href.replace(/[\\()]/g, "\\$&") : href;
+}
 
 /** 幕布节点 HTML -> 写入时用的格式语法，写进去什么就读回什么 */
 export function htmlToRich(html: string | undefined, docId?: string): string {
   if (!html) return "";
-  return joinPieces((html.match(TOP_LEVEL) ?? []).flatMap((part): Piece[] => {
+  const rows = readTable(html);
+  if (rows) return tableMarkdown(rows);
+  if (html.startsWith("<span>") && html.endsWith("</span>")) {
+    const body = html.slice(6, -7);
+    if (!/[<&\u200b]/.test(body)) return escapeRich(body);
+  }
+  const paragraphs = html.replace(/<\/p>\s*<p\b[^>]*>/gi, "\n");
+  return joinPieces((paragraphs.match(TOP_LEVEL) ?? []).flatMap((part): Piece[] => {
     const classes = (part.match(/^<(?:a|span)\b[^>]*?\bclass="([^"]*)"/)?.[1] ?? "").split(/\s+/).filter(Boolean);
+    const plain = htmlToText(part);
+    if (!plain) return [];
+    if (classes.includes("codespan")) {
+      return [{ marks: marksOf(classes), body: plain, code: true }];
+    }
     // 标签开头的 # 不转义，写回时按幕布规则重新识别成标签
-    let text = escapeRich(htmlToText(part));
-    if (classes.includes("tag")) text = text.replace(/^\\#/, "#");
+    let text = escapeRich(plain);
+    const tag = classes.includes("tag");
+    if (tag) text = text.replace(/^\\#/, "#");
     if (part.startsWith("<a")) {
       const href = htmlToText(part.match(/\bhref="([^"]*)"/)?.[1] ?? "");
-      return [href ? { marks: marksOf(classes), body: `[${text}](${href})` } : text];
+      if (!href) return [text];
+      const url = markdownUrl(href);
+      return [{ marks: marksOf(classes), body: `[${text.replaceAll("]", "\\]")}](${url})` }];
     }
     if (classes.includes("node-mention")) {
       // 指向别的文档时带上文档 ID：[[文档ID#文字]]
       const target = part.match(/\bdata-doc="([^"]*)"/)?.[1];
-      return [{ marks: marksOf(classes), body: target && docId && target !== docId ? `[[${target}#${text.trim()}]]` : `[[${text.trim()}]]` }];
+      const label = text.trim().replaceAll("]", "\\]");
+      return [{ marks: marksOf(classes), body: target && docId && target !== docId ? `[[${target}#${label}]]` : `[[${label}]]` }];
     }
-    if (!text) return [];
-    // 代码放最内层：写入时代码内部不再解析格式
-    classes.sort((a, b) => Number(a === "codespan") - Number(b === "codespan"));
     // 写入语法要求斜体星号内侧不是空白，所以含斜体时两侧空白移到所有标记外面（空白上的格式看不出来）
     const [, before, body, after] = classes.includes("italic") ? text.match(/^(\s*)([\s\S]*?)(\s*)$/)! : ["", "", text, ""];
     if (!body) return [text];
-    return [before, { marks: marksOf(classes), body }, after];
+    return [before, { marks: marksOf(classes), body, tag }, after];
   }));
 }
 
@@ -159,22 +229,44 @@ const marksOf = (classes: string[]) => classes.map(marksFor).filter((marks) => m
 
 /** 拼接片段：相邻片段共有的外层标记只写一对，免得读出 **甲****{red}乙{/red}** 这种写法 */
 function joinPieces(pieces: Piece[]): string {
+  const merged: Piece[] = [];
+  for (const piece of pieces) {
+    if (piece === "") continue;
+    const previous = merged.at(-1);
+    if (typeof piece !== "string" && piece.code && previous && typeof previous !== "string" && previous.code
+      && piece.marks.length === previous.marks.length
+      && piece.marks.every(([mark], index) => mark === previous.marks[index][0])) {
+      previous.body += piece.body;
+    } else {
+      merged.push(piece);
+    }
+  }
   let out = "";
+  let previousTag = false;
   const open: [string, string][] = [];
   const closeTo = (depth: number) => { while (open.length > depth) out += open.pop()![1]; };
-  for (const piece of pieces) {
-    if (typeof piece === "string") {
-      if (piece) { closeTo(0); out += piece; }
-      continue;
-    }
+  for (const part of merged) {
+    const piece: Exclude<Piece, string> = typeof part === "string" ? { marks: [], body: part } : part;
     // 粗体、斜体都用星号：两段里还有另一种星号格式时不合并，免得收尾连成 *** 写回时分不清
     const stars = new Set([...open, ...piece.marks].map(([left]) => left).filter((left) => left.startsWith("*")));
     let shared = 0;
     while (shared < open.length && shared < piece.marks.length && open[shared][0] === piece.marks[shared][0]
       && !(open[shared][0].startsWith("*") && stars.size > 1)) shared++;
+    if (out && shared === open.length && shared === piece.marks.length && (previousTag || piece.tag)) {
+      out += tagBoundary(out.at(-1)!, piece.code ? "`" : unescapeMarkdown(piece.body)[0], previousTag, piece.tag === true);
+    }
     closeTo(shared);
     for (const marks of piece.marks.slice(shared)) { out += marks[0]; open.push(marks); }
-    out += piece.body;
+    if (piece.code) {
+      const width = [...piece.body.matchAll(/`+/g)].reduce((max, match) => Math.max(max, match[0].length + 1), 1);
+      const fence = "`".repeat(width);
+      const needsPadding = /^`|`$/.test(piece.body) || (piece.body.startsWith(" ") && piece.body.endsWith(" ") && /[^ ]/.test(piece.body));
+      const pad = needsPadding ? " " : "";
+      out += fence + pad + piece.body + pad + fence;
+    } else {
+      out += piece.body;
+    }
+    previousTag = piece.tag === true;
   }
   closeTo(0);
   return out;
@@ -187,47 +279,141 @@ interface MarkdownOptions {
   includeIds?: boolean;
 }
 
-function nodeToMarkdown(node: MubuNode, depth: number, options: MarkdownOptions): string {
-  const { docId } = options;
-  const indent = "  ".repeat(depth);
+/** 节点自己的显示内容，供读取与按文字定位共用 */
+export function nodeContentToMarkdown(node: MubuNode, docId?: string): string {
   const text = htmlToRich(node.text, docId).trim();
-  const note = htmlToRich(node.note, docId).trim();
   // 开头标记与写入语法一致：{h1}-{h3} 标题、{emoji:X} 图标、taskStatus 1 = [ ] 待办, 2 = [x] 已完成、{due:} {remind:} 日期提醒
   const task = ({ 1: "[ ] ", 2: "[x] " } as Record<number, string>)[node.taskStatus ?? 0] ?? "";
   const heading = node.heading ? `{h${node.heading}} ` : "";
   const emoji = node.emoji ? `{emoji:${node.emoji}} ` : "";
   // 幕布只在待办上显示日期；按本机时区输出，写回时同样按本机时区解释
   const deadline = task && node.deadline ? new Date(node.deadline * 1000) : undefined;
-  const due = deadline ? `{due:${deadline.toLocaleDateString("sv-SE")}${node.deadlineType === "datetime" ? ` ${deadline.toTimeString().slice(0, 5)}` : ""}} ` : "";
+  const date = deadline && [
+    String(deadline.getFullYear()).padStart(4, "0"),
+    String(deadline.getMonth() + 1).padStart(2, "0"),
+    String(deadline.getDate()).padStart(2, "0"),
+  ].join("-");
+  const due = deadline ? `{due:${date}${node.deadlineType === "datetime" ? ` ${deadline.toTimeString().slice(0, 5)}` : ""}} ` : "";
   const remind = due && node.remindAt && node.remindType ? `{remind:${node.remindType}} ` : "";
 
-  // 多行文本的续行缩进到节点下，避免看起来像独立段落
   // 图片接在文字后面，写回时 splitImages 会把幕布图片重新挂到节点上
-  const pictures = (node.images ?? []).map((image) => `![image](${IMAGE_HOST}${image.uri})`).join(" ");
-  const body = [text, pictures].filter(Boolean).join(" ").split("\n").join(`\n${indent}  `);
-  // 带 ID 时空节点也输出，才能按 ID 修改或删除它
-  const id = options.includeIds && node.id ? `${body ? " " : ""}<!-- id:${node.id} -->` : "";
-  let md = body || id ? `${indent}${depth === 0 ? "## " : "- "}${heading}${emoji}${task}${due}${remind}${body}${id}\n` : "";
-  if (note) md += note.split("\n").map((line) => `${indent}  > ${line}\n`).join("");
-  return md + (node.children ?? []).map((child) => nodeToMarkdown(child, depth + 1, options)).join("");
+  const pictures = (node.images ?? []).map((image) => `![image](${markdownUrl(IMAGE_HOST + image.uri)})`).join(" ");
+  return (heading + emoji + task + due + remind + [text, pictures].filter(Boolean).join(" ")).trimEnd();
 }
 
+export function indentNodeContent(content: string, depth: number, table = false): string {
+  // 列表项首行全是 - 时，"- " 前缀会让整行成为分隔线，写回时被并进上一个节点。
+  if (depth > 0 && !table) content = content.replace(/^(?=-(?:[ \t]*-)+[ \t]*(?:\n|$))/, "\\");
+  if (!content.includes("\n")) return content;
+  if (table) return content.replaceAll("\n", "\n" + "  ".repeat(depth));
+  const prefix = "  ".repeat(depth + 1);
+  return content.split("\n").map((line, index) => {
+    if (index === 0) return line;
+    return prefix + line.replace(CONTINUATION_BLOCK, "$1\\$2");
+  }).join("\n");
+}
+
+function nodeToMarkdown(node: MubuNode, depth: number, options: MarkdownOptions): { md: string; table: boolean } {
+  const indent = "  ".repeat(depth);
+  let note: string;
+  try {
+    note = htmlToRich(node.note, options.docId).trim();
+  } catch (error) {
+    if (!(error instanceof TableError)) throw error;
+    note = `⚠ ${error.message}，请在幕布网页查看原表，勿将此提示写回`;
+  }
+  let table = isTable(node.text);
+  let content: string;
+  try {
+    content = nodeContentToMarkdown(node, options.docId);
+  } catch (error) {
+    if (!(error instanceof TableError)) throw error;
+    table = false;
+    content = `⚠ ${error.message}，请在幕布网页查看原表，勿将此提示写回`;
+  }
+  const body = indentNodeContent(content, depth, table);
+  // 带 ID 时空节点也输出，才能按 ID 修改或删除它
+  const id = options.includeIds && node.id ? `${body ? " " : ""}<!-- id:${node.id} -->` : "";
+  let md = body || id || note ? `${indent}${table ? "" : depth === 0 ? "## " : "- "}${body}${id}\n` : "";
+  if (table) md = "\n" + md + "\n";
+  if (note) md += note.split("\n").map((line) => `${indent}  > ${line}\n`).join("");
+  for (const child of node.children ?? []) md += nodeToMarkdown(child, depth + 1, options).md;
+  return { md, table };
+}
+
+// Markdown 没有结束标题层级的语法。仅当顶层表格紧随另一主题时标明层级。
+const ROOT_TABLE = "<!-- mubu:root-table -->";
+
 export function docToMarkdown(name: string | undefined, nodes: MubuNode[], options: MarkdownOptions = {}): string {
-  return `# ${name || "Untitled"}\n\n` + nodes.map((node) => nodeToMarkdown(node, 0, options)).join("");
+  let afterHeading = false;
+  return `# ${name || "Untitled"}\n\n` + nodes.map(node => {
+    const { md, table } = nodeToMarkdown(node, 0, options);
+    const reset = afterHeading && table;
+    if (md) afterHeading = !table;
+    return (reset ? "\n" + ROOT_TABLE + "\n" : "") + md;
+  }).join("");
 }
 
 // --- Markdown -> 幕布大纲 ---
 
 interface ParsedNode {
   text: string;
+  table?: string[][];
+  images?: string[];
+  /** 续行去掉转义后，行内代码的末尾可能与独立围栏相同，沿用解析时的判断。 */
+  inlineCode?: true;
   /** 紧跟在节点下的 > 引用行，作为幕布描述（与 docToMarkdown 的输出对称） */
   note?: string;
   children: ParsedNode[];
 }
 
-const TABLE_ROW = /^\|.*\|[ \t]*$/;
-const TABLE_SEPARATOR = /^\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/;
-const tableCells = (row: string) => row.trim().slice(1, -1).split("|").map((cell) => cell.trim());
+const BLOCK_PREFIX = /^(?:#{1,6}(?:[ \t]|$)|>|(?:[-+*]|\d+[.)])(?:[ \t]|$)|`{3,}|~{3,})/;
+// 正文续行的标记不能开启 Markdown 块，原有反斜杠也要原样保留。
+const CONTINUATION_MARKER = /(?:#{1,6}(?=[ \t]|$)|>|[-+*](?=[ \t]|$)|\d+(?=[.)](?:[ \t]|$))|`{3,}|~{3,}|(?=[\t :|-]*\|[\t :|-]*$)[|:-])/;
+const CONTINUATION_BLOCK = new RegExp(`^([ \\t]*)(\\\\*${CONTINUATION_MARKER.source})`);
+const CONTINUATION_ESCAPE = new RegExp(`^([ \\t]*)\\\\(?=\\\\*${CONTINUATION_MARKER.source})`);
+
+function tableMarkdown(rows: string[][]): string {
+  const lines = rows.map(row => "| " + row.map(cell => cell.replace(/[\\|`]/g, "\\$&")
+    .replace(/&(?=amp;|lt;|#\d+;)/g, "&amp;").replaceAll("<", "&lt;")
+    .replace(/^[^\S\n]+|[^\S\n]+$/gu, spaces => [...spaces].map(s => `&#${s.charCodeAt(0)};`).join(""))
+    .replaceAll("\n", "<br>")).join(" | ") + " |");
+  lines.splice(1, 0, "| " + rows[0].map(() => "---").join(" | ") + " |");
+  return lines.join("\n");
+}
+
+function tableCells(line: string): string[] | undefined {
+  if (!line.includes("|")) return undefined;
+  const row = line.trim().replace(/(\|)\s+<!-- id:[\w-]+ -->$/, "$1");
+  if (BLOCK_PREFIX.test(row)) return undefined;
+  const cells: string[] = [];
+  let start = 0;
+  let cell = "";
+  const spans = row.includes("`") ? inlineCodeSpans(row) : [];
+  let code = 0;
+  for (const match of row.matchAll(/\\(.)|(\|)/g)) {
+    while (code < spans.length && spans[code].end <= match.index) code++;
+    if (match[2]) {
+      if (spans[code]?.start <= match.index) continue;
+      cells.push((cell + row.slice(start, match.index)).trim());
+      cell = "";
+    } else if (match[1] === "|" || match[1] === "\\" || match[1] === "`") {
+      cell += row.slice(start, match.index) + match[1];
+    } else {
+      continue;
+    }
+    start = match.index + match[0].length;
+  }
+  if (!cells.length) return undefined;
+  cells.push((cell + row.slice(start)).trim());
+  if (row.startsWith("|")) cells.shift();
+  if (row.endsWith("|") && cells.at(-1) === "") cells.pop();
+  return cells.map(value => value.replace(/<br\s*\/?>/gi, "\n").replaceAll("&lt;", "<")
+    .replace(/&#(\d+);/g, (entity, code) => {
+      const space = String.fromCharCode(Number(code));
+      return Number(code) <= 65535 && /\s/.test(space) ? space : entity;
+    }).replaceAll("&amp;", "&"));
+}
 
 function indentationWidth(whitespace: string): number {
   let width = 0;
@@ -237,13 +423,61 @@ function indentationWidth(whitespace: string): number {
   return width;
 }
 
-// 支持标题、列表、段落、代码块、引用（转描述）、表格（每行一个节点）；分隔线原样保留为文本
+function parseTable(lines: string[], index: number, indent: number) {
+  const start = index;
+  const first = lines[index].trimStart();
+  if (!first.includes("|") || !lines[index + 2]?.includes("|")) return;
+  const body = parseRichPrefix(first).text;
+  const header = body.startsWith("|") ? body : first;
+  const headers = tableCells(header);
+  if (!headers?.length) return;
+  const width = headers.length;
+  const table = [headers];
+  let images: string[] = [];
+  while (index + 2 < lines.length) {
+    const line = lines[index + 2];
+    if (indentationWidth(line.match(/^[ \t]*/)![0]) < indent) break;
+    const cells = tableCells(line);
+    if (!cells) break;
+    // 仅解析末尾竖线之外的附件，单元格内的图片语法永远是纯文本。
+    if (cells.length === width + 1 && line.trimStart().startsWith("|")) {
+      const suffix = cells.at(-1)!.replace(/\s+<!-- id:[\w-]+ -->$/, "");
+      const split = splitImages(suffix);
+      if (!split.text && split.images.length && split.images.every(src => src.startsWith(IMAGE_HOST))) {
+        images = split.images;
+        cells.pop();
+      }
+    }
+    if (index === start) {
+      if (cells.length !== width || !cells.every(cell => /^:?-+:?$/.test(cell))) return;
+    } else {
+      if (cells.length > width) throw new Error(`表格第 ${table.length + 1} 行的列数超过表头，请用 \\| 表示单元格内的竖线`);
+      while (cells.length < width) cells.push("");
+      table.push(cells);
+    }
+    index += 2;
+    if (images.length) break;
+  }
+  if (index === start) return;
+  const text = first.slice(0, first.length - header.length) + tableMarkdown(table);
+  return { index, node: { text, table, ...(images.length && { images }), children: [] } };
+}
+
+export function singleTable(input: string) {
+  const lines = input.split(/(\r\n?|\n)/);
+  const parsed = parseTable(lines, 0, 0);
+  if (!parsed) return;
+  if (parsed.index !== lines.length - 1) throw new Error("修改表格时只接受一张完整表格，描述请使用 note 参数");
+  return parsed.node;
+}
+
+// 支持标题、列表、段落、代码块、引用（转描述）、原生表格；分隔线原样保留为文本
 // shortcut: 不支持 HTML 块、脚注、setext 标题等，需要时换成完整的 Markdown 解析器
 export function markdownToOutline(markdown: string): ParsedNode[] {
   const roots: ParsedNode[] = [];
   const headings: { level: number; node: ParsedNode }[] = [];
   const list: { indent: number; node: ParsedNode }[] = [];
-  let paragraph: { parent: ParsedNode | ParsedNode[]; node: ParsedNode } | undefined;
+  let paragraph: { parent: ParsedNode | ParsedNode[]; node: ParsedNode; fromHeading?: boolean } | undefined;
   // 最近新建的节点；更深缩进的 > 行挂到它的描述上（标题的缩进记为 -1）
   let last: { indent: number; node: ParsedNode } | undefined;
 
@@ -251,7 +485,15 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
   const lines = markdown.split(/(\r\n?|\n)/);
   for (let index = 0; index < lines.length; index += 2) {
     const line = lines[index];
-    if (!line.trim()) {
+    if (line === ROOT_TABLE && lines[index + 2] === "" && parseRichPrefix(lines[index + 4] ?? "").text.startsWith("| ")) {
+      while (headings.length && headings.at(-1)!.level > 1) headings.pop();
+      paragraph = undefined;
+      continue;
+    }
+    const headingContinuation = paragraph?.fromHeading && line.startsWith("  ");
+    const listContinuation = paragraph && paragraph.parent === paragraph.node && list.length
+      && indentationWidth(line.match(/^[ \t]*/)![0]) > list.at(-1)!.indent;
+    if (!line.trim() && !headingContinuation && !listContinuation) {
       paragraph = undefined;
       continue;
     }
@@ -269,17 +511,13 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
       continue;
     }
 
-    if (TABLE_ROW.test(content) && TABLE_SEPARATOR.test((lines[index + 2] ?? "").trim())) {
-      const headers = tableCells(content);
-      index += 2;
-      while (index + 2 < lines.length && TABLE_ROW.test(lines[index + 2].trim())) {
-        index += 2;
-        const cells = tableCells(lines[index]);
-        const text = cells.map((cell, column) => (headers[column] ? `${headers[column]}：${cell}` : cell)).join(" ｜ ");
-        const node: ParsedNode = { text, children: [] };
-        siblings.push(node);
-        last = { indent, node };
-      }
+    const parsed = parseTable(lines, index, indent);
+    if (parsed) {
+      index = parsed.index;
+      const node = parsed.node;
+      siblings.push(node);
+      list.push({ indent, node });
+      last = { indent, node };
       paragraph = undefined;
       continue;
     }
@@ -290,17 +528,20 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
       const title = (heading[2] ?? "").replace(/(?:^|[ \t]+)#+[ \t]*$/, "").trimEnd();
       while (headings.length && headings.at(-1)!.level >= level) headings.pop();
       const node: ParsedNode = { text: title, children: [] };
+      const marker = level === 2 && indent === 0 && title.match(FENCED_CODE)?.[1];
+      if (marker && inlineCodeEnding(lines, index + 2, marker, "  ")) node.inlineCode = true;
       (headings.at(-1)?.node.children ?? roots).push(node);
       headings.push({ level, node });
       last = { indent: -1, node };
-      paragraph = undefined;
+      // get_doc 使用二级标题承载顶层节点，后续正文行缩进两个空格
+      paragraph = level === 2 && indent === 0 ? { parent: node, node, fromHeading: true } : undefined;
       continue;
     }
 
     const thematicBreak = /^(?:\*(?:[ \t]*\*){2,}|-(?:[ \t]*-){2,})[ \t]*$/.test(content);
     const item = !thematicBreak && content.match(/^(?:[-+*]|\d+[.)])[ \t]+(.*)/s);
-    const fence = (item ? item[1] : content).match(/^(`{3,})[^`]*$|^(~{3,})/);
-    if (fence) {
+    const fence = (item ? item[1] : content).match(FENCED_CODE);
+    if (fence && !(item && fence[1] && inlineCodeEnding(lines, index + 2, fence[1], " ".repeat(indent + 2)))) {
       const marker = fence[1] ?? fence[2];
       const closing = new RegExp(`^[ \\t]*${marker[0]}{${marker.length},}[ \\t]*$`);
       let code = item ? item[1] : line;
@@ -316,13 +557,20 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
       paragraph = undefined;
     } else if (item) {
       const node: ParsedNode = { text: item[1], children: [] };
+      if (fence) node.inlineCode = true;
       siblings.push(node);
       list.push({ indent, node });
       last = { indent, node };
       paragraph = { parent: node, node };
+    } else if (headingContinuation && paragraph) {
+      paragraph.node.text += "\n" + line.slice(2).replace(CONTINUATION_ESCAPE, "$1");
     } else {
       // 前面没有可挂描述的节点时，引用当普通段落，去掉 >
-      const text = quote ? quote[1] : listParent ? content : line;
+      const continuationIndent = listParent && list.at(-1)!.indent + 2;
+      const continuation = listContinuation && continuationIndent && line.startsWith(" ".repeat(continuationIndent))
+        ? line.slice(continuationIndent).replace(CONTINUATION_ESCAPE, "$1")
+        : content;
+      const text = quote ? quote[1] : listParent ? continuation : line;
       if (paragraph && (paragraph.parent === siblings || (listParent && paragraph.parent === listParent))) {
         paragraph.node.text += `\n${text}`;
       } else {

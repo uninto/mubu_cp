@@ -38,6 +38,39 @@ test("列表项的续行并入该列表项", () => {
   assert.deepEqual(markdownToOutline("- a\n  续行"), [n("a\n续行")]);
 });
 
+test("表格在退出列表缩进时结束", () => {
+  const [parent, next] = markdownToOutline("- 父\n  | 甲 | 乙 |\n  | --- | --- |\n外层 | 正文");
+  assert.deepEqual(parent.children[0].table, [["甲", "乙"]]);
+  assert.equal(next.text, "外层 | 正文");
+});
+
+test("表格支持省略边缘竖线，转义竖线保留在原列", () => {
+  const md = "名称 | 价格\n--- | ---\n红\\|绿 | 2\n蓝 | 3\n\n后文";
+  const [table, ...rest] = markdownToOutline(md);
+  assert.deepEqual(table.table, [["名称", "价格"], ["红|绿", "2"], ["蓝", "3"]]);
+  assert.deepEqual(rest, [n("后文")]);
+});
+
+test("表格后的列表、标题、引用和围栏仍是独立块", () => {
+  const table = "名称 | 价格\n--- | ---\n茶 | 2\n";
+  for (const [block, expected] of [
+    ["- 清单 | 次日", n("清单 | 次日")],
+    ["## 标题 | 后文", n("标题 | 后文")],
+    ["> 引用 | 后文", n("引用 | 后文")],
+    ["```sh | x\nprintf x\n```", n("```sh | x\nprintf x\n```")],
+  ] as const) {
+    const [grid, ...rest] = markdownToOutline(table + block);
+    assert.deepEqual(grid.table, [["名称", "价格"], ["茶", "2"]]);
+    assert.deepEqual(rest, [expected]);
+  }
+});
+
+test("表格保留空列、行内代码竖线及嵌套关系", () => {
+  const [parent] = markdownToOutline("- 路线\n  | 名称 | 距离 |\n  | :--- | ---: |\n  | `a|b` | |\n  | 路段 | 3 |\n  - 后续");
+  assert.deepEqual(parent.children[0].table, [["名称", "距离"], ["`a|b`", ""], ["路段", "3"]]);
+  assert.equal(parent.children[1].text, "后续");
+});
+
 test("分隔线不被当作列表项，原样保留为文本节点", () => {
   assert.deepEqual(markdownToOutline("a\n\n---\n\n* * *"), [n("a"), n("---"), n("* * *")]);
 });

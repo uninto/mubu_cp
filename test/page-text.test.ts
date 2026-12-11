@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { pageText } from "../src/format.ts";
+import { pageText, searchExcerpt } from "../src/format.ts";
 
 const NOTICE = /\n…（已截断，共 (\d+) 字符，用 offset=(\d+) 继续读取）$/;
 
@@ -41,8 +41,18 @@ test("单行超过页大小时按页大小硬截断，续读仍能拼回原文",
   assert.equal(pages.join(""), text);
 });
 
+test("硬截断避开 Unicode 代理对，下一页按原文偏移继续读", () => {
+  assert.deepEqual(readAll("a🌞b", 2), ["a", "🌞", "b"]);
+  assert.deepEqual(readAll("🌞b", 1), ["🌞", "b"]);
+  assert.throws(() => pageText("a🌞b", 2, 2), /字符中间/);
+});
+
 test("offset 非法时报错", () => {
   assert.throws(() => pageText("abc", -1, 10), /非负整数/);
   assert.throws(() => pageText("abc", 1.5, 10), /非负整数/);
   assert.throws(() => pageText("abc", 3, 10), /超出文档长度/);
+});
+
+test("搜索摘要跳过无法转换的表格节点，不让整次搜索失败", () => {
+  assert.equal(searchExcerpt({ nodes: [{ text: '<div class="table-container"><table class="auto-table"><thead><tr><th colspan="2"><span class="edit-area">x</span></th></tr></thead><tbody></tbody></table></div>' }, { text: "<span>命中内容</span>" }] }, ["命中"]), "命中内容");
 });

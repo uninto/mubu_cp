@@ -35,6 +35,12 @@ test("非法日期与不匹配的提醒类型报错", () => {
   assert.throws(() => taskDate({ remind: "before_5_min" }), /必须和 \{due/);
 });
 
+test("四位年份原样保存，包括 100 年以前的闰日", () => {
+  const date = new Date(taskDate({ due: "0004-02-29" })!.deadline * 1000);
+  assert.deepEqual([date.getFullYear(), date.getMonth(), date.getDate()], [4, 1, 29]);
+  assert.throws(() => taskDate({ due: "0042-02-29" }), /日期不存在/);
+});
+
 test("读出：待办上的日期提醒输出成写入语法，非待办不输出", () => {
   const nodes = [
     { text: "<span>日期提醒</span>", taskStatus: 1, ...WEB_SAVED },
