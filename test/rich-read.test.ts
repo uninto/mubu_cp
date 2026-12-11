@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { docToMarkdown, htmlToRich, htmlToText, markdownToOutline, richOutline } from "../src/markdown.ts";
+import { docToMarkdown, htmlToRich, htmlToText, IMAGE_HOST, markdownToOutline, richOutline } from "../src/markdown.ts";
+import { imageSize } from "../src/images.ts";
 import { renderRichText } from "../src/rich.ts";
 import { findNode, mentionResolver, outlineNodes, type DocumentData } from "../src/mubu-client.ts";
 
@@ -46,7 +47,8 @@ test("嵌套格式写入为幕布的多 class span，读回保持原写法", () 
   const html = renderRichText("a **粗{red}红{/red}** [=**挖空粗**=]", mention);
   assert.equal(html, '<span>a </span><span class="bold">粗</span><span class="bold text-color-red">红</span>'
     + '<span> </span><span class="mask bold">挖空粗</span>');
-  assert.equal(htmlToRich(html), "a **粗****{red}红{/red}** [=**挖空粗**=]");
+  // 相邻片段共有的外层格式合并成一对标记，读出与写入时的写法相同
+  assert.equal(htmlToRich(html), "a **粗{red}红{/red}** [=**挖空粗**=]");
   // 读回的写法再写一次，结果不变
   assert.equal(renderRichText(htmlToRich(html), mention), html);
   // 代码内部不解析格式；代码叠加其他格式时读成代码在最内层
@@ -80,13 +82,15 @@ test("链接和关联带外层格式：读出带标记，写回存成幕布的�
   // HTML 取自幕布网页里选中链接、关联后按 Cmd+B 实际保存的数据（去掉了无关属性）
   const link = '<span class="bold">前 </span><a class="bold content-link" href="https://mubu.com/"><span class="content-link-text">幕布</span></a>';
   const ref = '<span class="bold text-color-red node-mention" data-doc="D" data-node="N"><span>标题一</span></span>';
-  assert.equal(htmlToRich(link), "**前 ****[幕布](https://mubu.com/)**");
+  assert.equal(htmlToRich(link), "**前 [幕布](https://mubu.com/)**");
   assert.equal(htmlToRich(ref, "D"), "**{red}[[标题一]]{/red}**");
   const ids = (html: string) => html.replace(/ (?:data-)?id="[^"]*"/g, "");
-  const written = ids(renderRichText("**前 ****[幕布](https://mubu.com/)**", mention));
+  const written = ids(renderRichText("**前 [幕布](https://mubu.com/)**", mention));
   assert.match(written, /^<span class="bold">前 <\/span><a class="bold content-link" [^>]*href="https:\/\/mubu.com\/">/);
   assert.match(ids(renderRichText("**{red}[[标题一]]{/red}**", mention)), /^<span class="bold text-color-red node-mention" /);
-  assert.equal(htmlToRich(written), "**前 ****[幕布](https://mubu.com/)**");
+  assert.equal(htmlToRich(written), "**前 [幕布](https://mubu.com/)**");
+  // 旧版读出的 **** 写法仍能写回成同样的结果
+  assert.equal(ids(renderRichText("**前 ****[幕布](https://mubu.com/)**", mention)), written);
 });
 
 test("接口返回的文档没有大纲时明确报错，不当成空文档", () => {
@@ -100,6 +104,41 @@ test("接口返回的文档没有大纲时明确报错，不当成空文档", ()
   for (const document of [{ baseVersion: 3 }, { baseVersion: 3, definition: '{"other":1}' }, { baseVersion: 3, definition: { nodes: {} } }]) {
     assert.throws(() => outlineNodes(document as DocumentData), /幕布返回的文档格式不认识/);
   }
+});
+
+test("图片：本地路径和幕布图片挂到节点，外部网址和描述里的图片转链接；get_doc 读出能写回", () => {
+  const cdn = `${IMAGE_HOST}document_image/a.png`;
+  const [item] = richOutline(markdownToOutline(`- 看图 ![图](/tmp/x.png) ![](${cdn}) ![外](https://e.com/b.png)\n  > 描述 ![d](/tmp/y.png)`));
+  assert.equal(item.text, "看图 [外](https://e.com/b.png)");
+  assert.deepEqual(item.images, ["/tmp/x.png", cdn]);
+  assert.equal(item.note, "描述 [d](/tmp/y.png)");
+  // 读：图片接在文字后面；只有图片的节点也要输出
+  const nodes = [
+    { id: "a", text: "<span>有图</span>", images: [{ id: "i", uri: "document_image/a.png", ow: 1, oh: 1 }] },
+    { id: "b", text: "", images: [{ id: "j", uri: "document_image/b.png", ow: 1, oh: 1 }] },
+  ];
+  const md = docToMarkdown("T", nodes);
+  assert.equal(md, `# T\n\n## 有图 ![image](${cdn})\n## ![image](${IMAGE_HOST}document_image/b.png)\n`);
+  // 写回：幕布图片网址重新挂到对应节点上
+  const [root] = richOutline(markdownToOutline(md));
+  assert.deepEqual(root.children!.map(({ text, images }) => [text, images]),
+    [["有图", [cdn]], ["", [`${IMAGE_HOST}document_image/b.png`]]]);
+  // 照抄带图片的整行作为 target 也能定位
+  assert.equal(findNode(nodes, `有图 ![image](${cdn})`).node.id, "a");
+});
+
+test("imageSize 从 PNG、GIF、JPEG 文件头读宽高，其他格式报错", () => {
+  const png = new Uint8Array(24);
+  png.set([0x89, 0x50, 0x4e, 0x47]);
+  new DataView(png.buffer).setUint32(16, 40);
+  new DataView(png.buffer).setUint32(20, 24);
+  assert.deepEqual(imageSize(png), { ow: 40, oh: 24 });
+  const gif = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 30, 0, 20, 0]);
+  assert.deepEqual(imageSize(gif), { ow: 30, oh: 20 });
+  // FFD8，一个 APP0 段（长度 4），然后 SOF0：长度、精度、高 16、宽 32
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0, 16, 0, 32, 3]);
+  assert.deepEqual(imageSize(jpeg), { ow: 32, oh: 16 });
+  assert.throws(() => imageSize(new TextEncoder().encode("RIFF0000WEBPVP8 ")), /只支持 PNG、JPEG、GIF/);
 });
 
 test("描述按正文同样的格式语法读出", () => {
@@ -174,6 +213,18 @@ test("docToMarkdown 输出标题、图标、待办标记和行内格式", () => 
     { text: '<span class="bold">学 Liquid</span>', taskStatus: 2 },
   ] }];
   assert.equal(docToMarkdown("T", nodes), "# T\n\n## {h2} {emoji:📅} 周计划\n  - [x] **学 Liquid**\n");
+});
+
+test("标签读出为 #文字，普通 # 带反斜杠，读出后原样写回", () => {
+  const noMention = () => { throw new Error("不应解析关联"); };
+  const tags = '<span class="tag">#测试</span><span> </span><span class="tag">#标签</span><span> </span>'; // 幕布网页实际保存的数据
+  assert.equal(htmlToRich(tags), "#测试 #标签 ");
+  assert.equal(renderRichText(htmlToRich(tags), noMention), tags);
+  assert.equal(htmlToRich('<span class="bold tag">#粗</span>'), "**#粗**");
+  const plain = "<span>C# 与 #不是标签</span>";
+  assert.equal(htmlToRich(plain), "C\\# 与 \\#不是标签");
+  assert.equal(renderRichText(htmlToRich(plain), noMention), plain);
+  assert.equal(findNode([{ id: "T", text: tags }], "#测试 #标签").node.id, "T");
 });
 
 test("findNode 按纯文字或带格式的写法定位唯一节点，并给出路径", () => {

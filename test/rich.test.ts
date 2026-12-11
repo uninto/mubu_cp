@@ -47,6 +47,20 @@ test("关联按目标节点生成 node-mention", () => {
   assert.deepEqual(JSON.parse(decodeURIComponent(dataText)), [{ type: 1, text: "标题一", style: {} }]);
 });
 
+test("#标签按幕布网页的规则识别成 class=\"tag\"", () => {
+  // 期望的 HTML 取自幕布网页里输入「#测试 #标签 」后保存的节点
+  assert.equal(renderRichText("#测试 #标签 ", noMention),
+    '<span class="tag">#测试</span><span> </span><span class="tag">#标签</span><span> </span>');
+  assert.equal(renderRichText("C# 与 a#b", noMention), "<span>C# 与 a#b</span>"); // # 前是字母数字不算
+  assert.equal(renderRichText("中文#标签。", noMention), '<span>中文</span><span class="tag">#标签</span><span>。</span>');
+  assert.equal(renderRichText("#1", noMention), '<span class="tag">#1</span>');
+  assert.equal(renderRichText("#a\\*b", noMention), '<span class="tag">#a</span><span>*b</span>'); // 字面 * 也是分隔符
+  assert.equal(renderRichText("\\#测试 #a#b", noMention), "<span>#测试 #a#b</span>"); // \# 是字面 #
+  assert.equal(renderRichText("**#粗** `#码` [#链](https://a.com)", noMention).replace(/data-id="[^"]+"/, ""),
+    '<span class="bold tag">#粗</span><span> </span><span class="codespan">#码</span><span> </span>'
+      + '<a class="content-link"  target="_blank" spellcheck="false" rel="noreferrer" href="https://a.com"><span class="content-link-text">#链</span></a>');
+});
+
 test("没有格式语法时与纯文本写法一致", () => {
   assert.equal(renderRichText("普通 * 星号", noMention), "<span>普通 * 星号</span>");
 });
@@ -55,4 +69,26 @@ test("开头的标记转成标题、图标、待办，顺序不限", () => {
   assert.deepEqual(parseRichPrefix("{h2} {emoji:💡} [x] 内容"), { text: "内容", heading: 2, emoji: "💡", taskStatus: 2 });
   assert.deepEqual(parseRichPrefix("[ ] 待办"), { text: "待办", taskStatus: 1 });
   assert.deepEqual(parseRichPrefix("普通 {h1}"), { text: "普通 {h1}" });
+});
+
+test("花括号标记可连写、后面可不加空格", () => {
+  assert.deepEqual(parseRichPrefix("{h1}{emoji:💡}标题"), { text: "标题", heading: 1, emoji: "💡" });
+  assert.deepEqual(parseRichPrefix("{h2}**加粗**"), { text: "**加粗**", heading: 2 });
+  assert.deepEqual(parseRichPrefix("{h3}****粗"), { text: "****粗", heading: 3 });
+  assert.deepEqual(parseRichPrefix("{emoji:💡}{red}红{/red}"), { text: "{red}红{/red}", emoji: "💡" });
+  assert.deepEqual(parseRichPrefix("[ ] {due:2026-12-11 22:30}{remind:before_5_min}提醒"),
+    { text: "提醒", taskStatus: 1, due: "2026-12-11 22:30", remind: "before_5_min" });
+  assert.deepEqual(parseRichPrefix("{h1}[x] 完成"), { text: "完成", heading: 1, taskStatus: 2 });
+});
+
+test("待办标记后必须有空格，开头的 [x](链接) 仍是链接", () => {
+  assert.deepEqual(parseRichPrefix("[x](https://a.com) 链接"), { text: "[x](https://a.com) 链接" });
+  assert.deepEqual(parseRichPrefix("[ ](https://a.com)"), { text: "[ ](https://a.com)" });
+  assert.deepEqual(parseRichPrefix("{h1}[x](https://a.com)"), { text: "[x](https://a.com)", heading: 1 });
+  assert.deepEqual(parseRichPrefix("[x]**粗**"), { text: "[x]**粗**" });
+  assert.deepEqual(parseRichPrefix("[x]"), { text: "", taskStatus: 2 });
+});
+
+test("转义的花括号不是标记", () => {
+  assert.deepEqual(parseRichPrefix("\\{h1}标题"), { text: "\\{h1}标题" });
 });

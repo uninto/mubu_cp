@@ -8,6 +8,10 @@ import {
   appendOutlineNodes,
   collaborationMemberId,
   deleteNode,
+  ensureDeletable,
+  ensureDoc,
+  ensureFolder,
+  listFolder,
   updateNode,
   outlineNodes,
   readDocument,
@@ -32,10 +36,15 @@ const parentFolderId = z.string().optional().describe("父文件夹 ID，根目�
 const RICH_SYNTAX = "；markdown 时支持幕布格式：**加粗** *斜体* ***粗斜体*** ~~删除~~ `代码` [=挖空=] <u>下划线</u> ==黄色高亮== "
   + "{bg-red|grey|olive|blue|pink|cyan}背景色{/bg-同色} {red|yellow|green|blue|purple}文字颜色{/同色} "
   + "[文字](https://…) [[本文档里同名节点]] [[文档ID#别的文档里同名节点]] 关联（节点文字须完全相同且唯一）；"
-  + "节点开头可写 {h1}-{h3} 标题、{emoji:💡} 图标、[ ] / [x] 待办；"
-  + "节点下一行缩进写 > 文字 作为描述；表格每行转成一个节点，图片转成链接；"
+  + "#标签（# 前是开头、空白、标点或汉字，标签到空白或标点为止，如 #待办 中文#标签；C# 不算）；"
+  + "节点开头可写 {h1}-{h3} 标题、{emoji:💡} 图标、[ ] / [x] 待办（花括号标记可连写，[ ] / [x] 后须有空格）；"
+  + "待办日期写 {due:2026-01-31} 或 {due:2026-01-31 09:30}（本机时区，没写 [ ] 时自动成为待办），"
+  + "可再加提醒 {remind:类型}：带时间的 on_target_time before_5_min before_10_min before_30_min before_1_hour before_2_hour before_1_day before_2_day，"
+  + "只有日期的 day_09_00 before_1_day_09_00 before_2_day_09_00 before_3_day_09_00 before_7_day_09_00；"
+  + "节点下一行缩进写 > 文字 作为描述；表格每行转成一个节点；"
+  + "![说明](/本地绝对路径或~/路径) 上传图片挂到该节点（PNG/JPEG/GIF），get_doc 读出的幕布图片网址可原样写回，其他网址的图片和描述里的图片转成链接；"
   + "格式可以嵌套，链接和关联也可以套格式（如 **[[节点]]**）；"
-  + "要写字面符号时在前面加反斜杠，如 \\*\\* \\[[ \\\\，读取结果里的字面符号也带反斜杠";
+  + "要写字面符号时在前面加反斜杠，如 \\*\\* \\[[ \\# \\\\，读取结果里的字面符号也带反斜杠";
 const TARGET = "要{action}的节点：照抄 mubu_get_doc 输出里该节点的文字（纯文字也可），必须在文档里唯一；"
   + "有重名时用 mubu_get_doc 的 include_ids 拿到 ID，写 id:XXXX";
 const contentFormat =z.enum(["text", "markdown"]).optional();
@@ -48,7 +57,7 @@ export function registerTools(server: McpServer): void {
       folder_id: z.string().optional().describe("文件夹 ID，不填则列根目录"),
     }),
   }, async ({ folder_id }) => {
-    const data = await apiPost<ListResult>("/v3/api/list/get", folder_id ? { folderId: folder_id } : {});
+    const data = await listFolder(folder_id);
     const folders = (data.folders || []).map((folder) => ({ ...folder, type: "folder" }));
     const docs = (data.documents || []).map((doc) => ({ ...doc, type: "doc" }));
     const lines = [...folders, ...docs].map((d) =>
@@ -150,6 +159,7 @@ export function registerTools(server: McpServer): void {
     const outline: OutlineItem[] = content_format === "markdown" ? richOutline(markdownToOutline(content ?? ""))
       : content ? [{ text: content }] : [];
     const memberId = outline.length ? await collaborationMemberId() : null;
+    await ensureFolder(folder_id || "0");
     const data = await apiPost<CreatedEntry | null>("/v3/api/list/create_doc", { folderId: folder_id || "0", name });
     const id = data?.doc?.id || data?.id;
     if (!id) throw new Error("幕布未返回新文档 ID，无法确认创建结果");
@@ -171,6 +181,7 @@ export function registerTools(server: McpServer): void {
       name: z.string().describe("文件夹名"),
     }),
   }, async ({ folder_id, name }) => {
+    await ensureFolder(folder_id || "0");
     const data = await apiPost<CreatedEntry | null>("/v3/api/list/create_folder", { folderId: folder_id || "0", name });
     const id = data?.folder?.id || data?.id;
     if (!id) throw new Error("幕布未返回新文件夹 ID，无法确认创建结果，请先用 mubu_list_docs 检查再重试");
@@ -184,6 +195,7 @@ export function registerTools(server: McpServer): void {
       name: z.string().describe("新标题"),
     }),
   }, async ({ doc_id, name }) => {
+    await ensureDoc(doc_id);
     await apiPost("/v3/api/list/rename_doc", { documentId: doc_id, name });
     return text(`文档已重命名为：${name}`);
   });
@@ -195,6 +207,7 @@ export function registerTools(server: McpServer): void {
       name: z.string().describe("新名称"),
     }),
   }, async ({ folder_id, name }) => {
+    await ensureFolder(folder_id);
     await apiPost("/v3/api/list/rename_folder", { id: folder_id, folderId: folder_id, name });
     return text(`文件夹已重命名为：${name}`);
   });
@@ -206,6 +219,7 @@ export function registerTools(server: McpServer): void {
       doc_id: z.string().describe("源文档 ID"),
     }),
   }, async ({ doc_id }) => {
+    await ensureDoc(doc_id);
     const data = await apiPost<CreatedEntry | null>("/v3/api/list/copy_doc", { id: doc_id });
     const id = data?.doc?.id || data?.docId || data?.id;
     // 复制可能已成功，不报错以免重试产生重复副本
@@ -220,6 +234,7 @@ export function registerTools(server: McpServer): void {
       target_folder_id: z.string().describe("目标文件夹 ID，根目录填 0"),
     }),
   }, async ({ type, id, target_folder_id }) => {
+    await Promise.all([type === "doc" ? ensureDoc(id) : ensureFolder(id), ensureFolder(target_folder_id)]);
     await apiPost("/v3/api/list/custom/drag", { dst: null, src: [{ type, id }], folderId: target_folder_id });
     return text(`已移动到文件夹 ${target_folder_id}`);
   });
@@ -250,7 +265,7 @@ export function registerTools(server: McpServer): void {
     inputSchema: z.object({
       doc_id: docId,
       target: z.string().describe(TARGET.replace("{action}", "修改")),
-      text: z.string().describe(`节点的完整新内容，没写的开头标记会被清除（如去掉 [ ] 就取消待办）${RICH_SYNTAX.replace("；markdown 时", "；")}`),
+      text: z.string().describe(`节点的完整新内容，没写的开头标记会被清除（如去掉 [ ] 就取消待办）；写了图片就替换节点原有图片，没写图片则保留原图${RICH_SYNTAX.replace("；markdown 时", "；")}`),
       note: z.string().optional().describe("新描述，支持和 text 一样的行内格式（不含开头标记）；不传则保留原描述，传空字符串则清空"),
     }),
   }, async ({ doc_id, target, text: body, note }) => {
@@ -271,7 +286,7 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_batch_delete", {
-    description: "删除一个或多个文档和文件夹（不可恢复，谨慎）",
+    description: "删除一个或多个文档和文件夹（不可恢复，谨慎）；有任何一项已删除或找不到时整批不删并报错",
     annotations: { destructiveHint: true },
     inputSchema: z.object({
       doc_ids: z.array(z.string()).optional().describe("文档 ID 列表"),
@@ -279,6 +294,7 @@ export function registerTools(server: McpServer): void {
     }),
   }, async ({ doc_ids: docs = [], folder_ids: folders = [] }) => {
     if (!docs.length && !folders.length) throw new Error("请至少提供一个 doc_ids 或 folder_ids");
+    await ensureDeletable(docs, folders);
     await apiPost("/v3/api/list/batch_delete", { docs, folders, password: "" });
     return text(`已批量删除 ${docs.length + folders.length} 项`);
   });

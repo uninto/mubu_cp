@@ -1,6 +1,9 @@
 // 幕布内部接口（api2.mubu.com）：请求、鉴权、读文档、追加大纲节点
-import { htmlToRich, htmlToText, type MubuNode, type OutlineItem } from "./markdown.ts";
-import { parseRichPrefix, randomId, renderRichText, type MentionTarget, type RichPrefix } from "./rich.ts";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { imageSize } from "./images.ts";
+import { htmlToRich, htmlToText, IMAGE_HOST, splitImages, type MubuImage, type MubuNode, type OutlineItem } from "./markdown.ts";
+import { parseRichPrefix, randomId, renderRichText, taskDate, type MentionTarget, type RichPrefix } from "./rich.ts";
 
 const API_BASE = "https://api2.mubu.com";
 const REQUEST_TIMEOUT_MS = 15000;
@@ -18,6 +21,8 @@ export interface ListEntry {
 export interface ListResult {
   folders?: ListEntry[];
   documents?: ListEntry[];
+  /** 列文件夹时返回的所在路径（含该文件夹自身）；deleted 非 0 表示已删除（实测删除后为 2） */
+  dir?: { id: string; deleted?: number }[];
 }
 
 /** 搜索接口的单条结果；不同版本把结果放在 documents / list / results 里 */
@@ -86,7 +91,7 @@ export async function apiPost<T = unknown>(path: string, body: object = {}, head
     if (/token|jwt|auth|login|登录/i.test(msg)) {
       throw new Error(`鉴权失败 (${msg})，MUBU_JWT_TOKEN 可能过期，请重新获取。`);
     }
-    throw new Error(`API 错误 code=${json.code}: ${msg}`);
+    throw Object.assign(new Error(`API 错误 code=${json.code}: ${msg}`), { code: json.code });
   }
 
   return json.data;
@@ -105,8 +110,46 @@ export function collaborationMemberId(): Promise<string> {
   return memberIdPromise;
 }
 
-export function readDocument(docId: string) {
-  return apiPost<DocumentData>("/v3/api/document/edit/get", { docId, password: "", isFromDocDir: true });
+export async function readDocument(docId: string) {
+  try {
+    return await apiPost<DocumentData>("/v3/api/document/edit/get", { docId, password: "", isFromDocDir: true });
+  } catch (error) {
+    // 实测文档已删除或 ID 不存在时幕布返回 code 16，msg 只有「用户ID:文档ID」
+    if ((error as { code?: unknown }).code === 16) {
+      throw new Error(`找不到文档 ${docId}：可能已删除、ID 有误或没有访问权限（幕布 code=16）`);
+    }
+    throw error;
+  }
+}
+
+// 实测幕布对已删除的文档、文件夹改名、复制、移动、在其中新建、再次删除都照样返回成功，
+// 所以这些操作前先确认对象还在，免得报假成功或在回收站里生成看不见的副本
+
+/** 列出文件夹内容，同时确认它存在且未删除；不传或传 "0" 列根目录 */
+export async function listFolder(folderId?: string): Promise<ListResult> {
+  const root = !folderId || folderId === "0";
+  const data = await apiPost<ListResult>("/v3/api/list/get", root ? {} : { folderId });
+  if (root) return data;
+  if (!Array.isArray(data?.dir)) throw new Error("幕布返回的目录格式不认识（没有 dir），接口可能变了，请检查 MCP 是否需要更新");
+  const self = data.dir.find((entry) => entry.id === folderId);
+  if (!self || self.deleted) throw new Error(`找不到文件夹 ${folderId}：可能已删除或 ID 有误`);
+  return data;
+}
+
+export async function ensureFolder(folderId: string): Promise<void> {
+  if (folderId !== "0") await listFolder(folderId);
+}
+
+export async function ensureDoc(docId: string): Promise<void> {
+  await readDocument(docId);
+}
+
+/** 批量删除前逐个确认；有任何一项找不到就整批不删，列出问题 ID */
+export async function ensureDeletable(docIds: string[], folderIds: string[]): Promise<void> {
+  const checks = [...docIds.map(ensureDoc), ...folderIds.map(ensureFolder)];
+  const problems = (await Promise.allSettled(checks))
+    .flatMap((result) => result.status === "rejected" ? [(result.reason as Error).message] : []);
+  if (problems.length) throw new Error(`未删除任何一项，以下对象无法确认存在：\n${problems.join("\n")}`);
 }
 
 /** 文档大纲；没有 nodes 数组时报错，免得接口格式变了被当成空文档（回读核对会误判删除成功） */
@@ -127,9 +170,52 @@ interface CreatedNode {
   note?: string;
   heading?: number;
   emoji?: string;
+  images?: MubuImage[];
+  imageLayouts?: { count: number }[];
+  deadline?: number;
+  remindAt?: number;
+  deadlineType?: string;
+  remindType?: string;
   modified: number;
   children: CreatedNode[];
 }
+
+type ImageFile = Omit<MubuImage, "id">;
+
+// 本地图片上传到幕布（网页同款 base64 接口，实测只收不带 data: 前缀的 base64）；幕布图片只读宽高、不重复上传
+async function loadImage(src: string): Promise<ImageFile> {
+  if (src.startsWith(IMAGE_HOST)) {
+    const resp = await fetch(src, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    if (!resp.ok) throw new Error(`读取幕布图片失败（HTTP ${resp.status}）：${src}`);
+    return { uri: src.slice(IMAGE_HOST.length), ...imageSize(new Uint8Array(await resp.arrayBuffer())) };
+  }
+  const path = src.replace(/^~(?=\/)/, homedir());
+  let bytes: Buffer;
+  try {
+    bytes = await readFile(path);
+  } catch (error) {
+    throw new Error(`读取本地图片失败：${path}（${(error as Error).message}）`);
+  }
+  const size = imageSize(bytes);
+  const data = await apiPost<{ fileId?: string } | null>("/v3/api/document/upload_img_base64", { data: bytes.toString("base64") });
+  if (!data?.fileId) throw new Error(`幕布未返回图片地址，上传未确认：${path}`);
+  return { uri: data.fileId, ...size };
+}
+
+/** 读出（必要时上传）一批图片，同一来源只处理一次 */
+async function loadImages(sources: string[]): Promise<Map<string, ImageFile>> {
+  const unique = [...new Set(sources)];
+  const files = await Promise.all(unique.map(loadImage));
+  return new Map(unique.map((src, index) => [src, files[index]]));
+}
+
+const imageFields = (sources: string[], files: Map<string, ImageFile>) => {
+  const images = sources.map((src) => ({ id: randomId(), ...files.get(src)! }));
+  return { images, imageLayouts: [{ count: images.length }] };
+};
+
+const sameImages = (expected: MubuImage[] | undefined, saved: MubuImage[] | undefined) =>
+  (expected ?? []).map((image) => image.uri).join("\n") === (saved ?? []).map((image) => image.uri).join("\n");
 
 const asHtml = (value: string) => `<span>${value.replaceAll("&", "&amp;")
   .replaceAll("<", "&lt;").replaceAll(">", "&gt;").replace(/\r\n?/g, "\n")}</span>`; // 换行存原样 \n，同 rich.ts 的 plain
@@ -151,16 +237,20 @@ function prepareNode(item: OutlineItem): PreparedNode {
   };
 }
 
-function buildNode({ id, item, prefix, children }: PreparedNode, resolve: (label: string) => MentionTarget): CreatedNode {
+function buildNode({ id, item, prefix, children }: PreparedNode, resolve: (label: string) => MentionTarget, files: Map<string, ImageFile>): CreatedNode {
+  const date = taskDate(prefix);
   const node: CreatedNode = {
     id,
-    taskStatus: prefix.taskStatus ?? 0,
+    // 与幕布网页一致：设了日期的节点自动成为待办
+    taskStatus: prefix.taskStatus ?? (date ? 1 : 0),
+    ...date,
     text: item.rich ? renderRichText(prefix.text, resolve) : asHtml(prefix.text),
     modified: Date.now(),
-    children: children.map((child) => buildNode(child, resolve)),
+    children: children.map((child) => buildNode(child, resolve, files)),
   };
   if (prefix.heading) node.heading = prefix.heading;
   if (prefix.emoji) node.emoji = prefix.emoji;
+  if (item.images?.length) Object.assign(node, imageFields(item.images, files));
   // markdown 写入的描述（> 行）同样支持格式；text 模式的 note 原样写入
   if (item.note) node.note = item.rich ? renderRichText(item.note, resolve) : asHtml(item.note);
   return node;
@@ -232,11 +322,16 @@ export function mentionResolver(docId: string, existing: MubuNode[], prepared: P
   };
 }
 
+const sameTaskDate = (expected: MubuNode, saved: MubuNode) => (saved.deadline ?? 0) === (expected.deadline ?? 0)
+  && (saved.remindAt ?? 0) === (expected.remindAt ?? 0) && (saved.remindType ?? "") === (expected.remindType ?? "");
+
 function matchesOutlineNode(expected: CreatedNode, saved: MubuNode | undefined): boolean {
   return !!saved && saved.id === expected.id && saved.text === expected.text
     && (!expected.note || saved.note === expected.note)
     && (saved.taskStatus ?? 0) === expected.taskStatus
     && saved.heading === expected.heading && saved.emoji === expected.emoji
+    && sameTaskDate(expected, saved)
+    && sameImages(expected.images, saved.images)
     && (saved.children?.length ?? 0) === expected.children.length
     && expected.children.every((child, index) => matchesOutlineNode(child, saved.children?.[index]));
 }
@@ -265,15 +360,19 @@ export async function appendOutlineNodes(docId: string, outline: OutlineItem[], 
   const { version, nodes } = await loadOutline(docId);
   const prepared = outline.map(prepareNode);
   const texts: string[] = [];
+  const sources: string[] = [];
   const collect = (items: OutlineItem[]) => items.forEach((item) => {
     if (item.rich) texts.push(item.text, item.note ?? "");
+    sources.push(...item.images ?? []);
     collect(item.children ?? []);
   });
   collect(outline);
   const resolve = mentionResolver(docId, nodes, prepared, await loadMentionDocs(docId, texts));
+  // 先读完、上传完所有图片再提交，图片出错时文档不会被写一半
+  const files = await loadImages(sources);
   const created = prepared.map((item, offset) => {
     const index = nodes.length + offset;
-    return { index, parentId: null, node: buildNode(item, resolve), path: ["nodes", index] };
+    return { index, parentId: null, node: buildNode(item, resolve, files), path: ["nodes", index] };
   });
 
   await postEvents(docId, version, memberId, [{ name: "create", created }]);
@@ -320,7 +419,8 @@ export function findNode(nodes: MubuNode[], target: string, docId?: string): Fou
     if (!match) throw new Error(`找不到 ID 为 ${id[1] ?? id[2]} 的节点`);
     return match;
   }
-  const wanted = parseRichPrefix(target.trim()).text.trim();
+  // 照抄 get_doc 输出时行尾可能带图片，按文字匹配前去掉
+  const wanted = parseRichPrefix(splitImages(target.trim()).text.trim()).text.trim();
   const hits: FoundNode[] = [];
   walkNodes(nodes, (found) => {
     if (htmlToText(found.node.text).trim() === wanted || htmlToRich(found.node.text, docId).trim() === wanted) hits.push(found);
@@ -346,18 +446,27 @@ export async function updateNode(docId: string, target: string, text: string, no
   const { version, nodes } = await loadOutline(docId);
   const { node, path } = findNode(nodes, target, docId);
   const id = requireId(node);
-  const prefix = parseRichPrefix(text.trim());
+  const { text: body, images: sources } = splitImages(text.trim());
+  const prefix = parseRichPrefix(body);
+  const date = taskDate(prefix);
   const resolve = mentionResolver(docId, nodes, [], await loadMentionDocs(docId, [text, note]));
   const updated: Record<string, unknown> = {
     id,
     text: renderRichText(prefix.text, resolve),
-    taskStatus: prefix.taskStatus ?? 0,
+    taskStatus: prefix.taskStatus ?? (date ? 1 : 0),
     heading: prefix.heading ?? 0,
     emoji: prefix.emoji ?? "",
+    // 没写 {due} 就清除日期，与网页清除日期时发的字段一致
+    deadline: date?.deadline ?? 0,
+    remindAt: date?.remindAt ?? 0,
+    deadlineType: date?.deadlineType ?? "",
+    remindType: date?.remindType ?? "",
     modified: Date.now(),
   };
-  // 描述在幕布里和正文存法相同，格式语法也相同（不含开头标记）
-  if (note !== undefined) updated.note = note ? renderRichText(note, resolve) : "";
+  // 写了图片就整体替换节点图片；没写则保留原图，免得只改文字时把图删掉
+  if (sources.length) Object.assign(updated, imageFields(sources, await loadImages(sources)));
+  // 描述在幕布里和正文存法相同，格式语法也相同（不含开头标记）；描述不能放图片，转成链接
+  if (note !== undefined) updated.note = note ? renderRichText(splitImages(note, false).text, resolve) : "";
   const original = Object.fromEntries(Object.keys(updated).map((key) => [key, (node as Record<string, unknown>)[key]]));
 
   await postEvents(docId, version, memberId, [{ name: "update", updated: [{ updated, original, path }] }]);
@@ -368,6 +477,8 @@ export async function updateNode(docId: string, target: string, text: string, no
     && (savedNode.taskStatus ?? 0) === updated.taskStatus
     && (savedNode.heading ?? 0) === updated.heading
     && (savedNode.emoji ?? "") === updated.emoji
+    && sameTaskDate(updated as MubuNode, savedNode)
+    && (!sources.length || sameImages(updated.images as MubuImage[], savedNode.images))
     && (note === undefined || (savedNode.note ?? "") === updated.note);
   if (!persisted) throw new Error("未确认节点修改已持久化，请检查文档后再重试");
   return savedVersion(saved);

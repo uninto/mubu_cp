@@ -1,0 +1,87 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { apiPost, ensureDeletable, ensureFolder, listFolder, readDocument } from "../src/mubu-client.ts";
+
+// 用替身 fetch 返回幕布的响应体，不访问网络
+function stubFetch(body: object) {
+  const original = globalThis.fetch;
+  process.env.MUBU_JWT_TOKEN ||= "test-token";
+  globalThis.fetch = (async () => new Response(JSON.stringify(body))) as typeof fetch;
+  return () => { globalThis.fetch = original; };
+}
+
+test("读取已删除或不存在的文档（幕布实测返回 code 16）时说明原因，不只给错误码", async () => {
+  const restore = stubFetch({ code: 16, msg: "12345:abcDEF" });
+  try {
+    await assert.rejects(readDocument("abcDEF"), (error: Error) => {
+      assert.match(error.message, /找不到文档 abcDEF/);
+      assert.match(error.message, /已删除/);
+      assert.match(error.message, /code=16/);
+      return true;
+    });
+  } finally {
+    restore();
+  }
+});
+
+// 按请求路径和参数给出响应，模拟幕布：已删除的文件夹 dir 里 deleted 为 2（实测），文档读取返回 code 16
+function stubRoutes(route: (path: string, body: Record<string, string>) => object) {
+  const original = globalThis.fetch;
+  process.env.MUBU_JWT_TOKEN ||= "test-token";
+  const calls: string[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    calls.push(path);
+    return new Response(JSON.stringify(route(path, JSON.parse(String(init.body)))));
+  }) as typeof fetch;
+  return { calls, restore: () => { globalThis.fetch = original; } };
+}
+const folderListing = (id: string, deleted: number) => ({ code: 0, data: { folders: [], documents: [], dir: [{ id, deleted, name: "f" }] } });
+
+test("文件夹已删除、不存在或返回格式不认识时明确报错；根目录不检查", async () => {
+  const { calls, restore } = stubRoutes((_, body) => {
+    if (body.folderId === "gone") return folderListing("gone", 2);
+    if (body.folderId === "missing") return { code: 0, data: { folders: [], documents: [], dir: [] } };
+    if (body.folderId === "odd") return { code: 0, data: { folders: [], documents: [] } };
+    return folderListing(body.folderId, 0);
+  });
+  try {
+    await assert.rejects(listFolder("gone"), /找不到文件夹 gone：可能已删除/);
+    await assert.rejects(ensureFolder("missing"), /找不到文件夹 missing/);
+    await assert.rejects(listFolder("odd"), /格式不认识/);
+    assert.deepEqual((await listFolder("ok")).folders, []);
+    const before = calls.length;
+    await ensureFolder("0");
+    assert.equal(calls.length, before, "根目录不发请求");
+  } finally {
+    restore();
+  }
+});
+
+test("批量删除前检查：有一项不存在就整批不删，并列出问题 ID", async () => {
+  const { restore } = stubRoutes((path, body) => {
+    if (path.endsWith("/document/edit/get")) return body.docId === "goneDoc" ? { code: 16, msg: "1:goneDoc" } : { code: 0, data: { name: "d" } };
+    return folderListing(body.folderId, body.folderId === "goneDir" ? 2 : 0);
+  });
+  try {
+    await assert.rejects(ensureDeletable(["okDoc", "goneDoc"], ["okDir", "goneDir"]), (error: Error) => {
+      assert.match(error.message, /未删除任何一项/);
+      assert.match(error.message, /goneDoc/);
+      assert.match(error.message, /goneDir/);
+      assert.doesNotMatch(error.message, /okDoc|okDir/);
+      return true;
+    });
+    await ensureDeletable(["okDoc"], ["okDir"]);
+  } finally {
+    restore();
+  }
+});
+
+test("其他接口错误仍带上幕布的错误码和原始信息", async () => {
+  const restore = stubFetch({ code: 5, msg: "参数错误" });
+  try {
+    await assert.rejects(apiPost("/v3/api/list/get"), /API 错误 code=5: 参数错误/);
+  } finally {
+    restore();
+  }
+});
