@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { markdownToOutline } from "../src/markdown.ts";
 
-type Node = { text: string; children: Node[] };
+type Node = { text: string; code?: true; children: Node[] };
 const n = (text: string, ...children: Node[]): Node => ({ text, children });
+const code = (text: string): Node => ({ text, code: true, children: [] });
 
 test("标题按级别嵌套，同级或更高级标题结束上一节", () => {
   assert.deepEqual(markdownToOutline("# A\n## B\n### C\n## D\n# E"), [
@@ -57,7 +58,7 @@ test("表格后的列表、标题、引用和围栏仍是独立块", () => {
     ["- 清单 | 次日", n("清单 | 次日")],
     ["## 标题 | 后文", n("标题 | 后文")],
     ["> 引用 | 后文", n("引用 | 后文")],
-    ["```sh | x\nprintf x\n```", n("```sh | x\nprintf x\n```")],
+    ["```sh | x\nprintf x\n```", code("printf x")],
   ] as const) {
     const [grid, ...rest] = markdownToOutline(table + block);
     assert.deepEqual(grid.table, [["名称", "价格"], ["茶", "2"]]);
@@ -75,16 +76,16 @@ test("分隔线不被当作列表项，原样保留为文本节点", () => {
   assert.deepEqual(markdownToOutline("a\n\n---\n\n* * *"), [n("a"), n("---"), n("* * *")]);
 });
 
-test("代码块整体成为一个节点，内部的 # 和 - 不解析，保留原换行", () => {
+test("代码块去掉围栏和语言标记，正文成为一个节点，内部的 # 和 - 不解析，保留原换行", () => {
   const md = "```js\r\n# 不是标题\r\n- 不是列表\r\n```\r\n后文";
   assert.deepEqual(markdownToOutline(md), [
-    n("```js\r\n# 不是标题\r\n- 不是列表\r\n```"),
+    code("# 不是标题\r\n- 不是列表"),
     n("后文"),
   ]);
 });
 
-test("列表项里的代码块挂在该列表层级", () => {
-  assert.deepEqual(markdownToOutline("- a\n  - ```\n    x\n    ```"), [n("a", n("```\n    x\n    ```"))]);
+test("列表项里的代码块挂在该列表层级，去掉列表缩进，保留代码自身缩进", () => {
+  assert.deepEqual(markdownToOutline("- a\n  - ```\n    x\n      y\n    ```"), [n("a", code("x\n  y"))]);
 });
 
 test("空输入返回空大纲", () => {

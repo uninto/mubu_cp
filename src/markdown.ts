@@ -9,6 +9,8 @@ export interface OutlineItem {
   note?: string;
   /** 为 true 时按 rich.ts 的格式语法转换，否则原样写入 */
   rich?: boolean;
+  /** 代码块正文：文字原样写入，描述仍按 rich 转换 */
+  code?: true;
   /** 要挂到节点上的图片：本地路径或幕布图片网址，写入时上传 */
   images?: string[];
   children?: OutlineItem[];
@@ -20,10 +22,39 @@ export const IMAGE_HOST = "https://document-image.imubu.com/";
 const IMAGE = /([ \t]*)!\[((?:\\.|[^\]\\])*)\]\(/g;
 const isLocalImage = (src: string) => /^(?:\/(?!\/)|~\/)/.test(src);
 
+const LINKED_IMAGE = /(?<!!)\[((?:\\.|[^\\[\]])*)!\[((?:\\.|[^\\\]])*)\]\(/g;
+const LABEL_REST = /((?:\\.|[^\\[\]])*)\]\(/y;
+
+// 图片套在链接里（[![说明](路径)](网址)）时，链接文字换成图片说明，图片移到链接后面按普通图片处理。
+function unwrapLinkedImages(value: string): string {
+  const codeSpans = inlineCodeSpans(value);
+  let out = "";
+  let offset = 0;
+  for (const match of value.matchAll(LINKED_IMAGE)) {
+    const start = match.index;
+    if (start < offset || codeSpans.some(code => code.start <= start && start < code.end)) continue;
+    let slashes = 0;
+    while (value[start - 1 - slashes] === "\\") slashes++;
+    if (slashes % 2) continue;
+    const [syntax, before, alt] = match;
+    const src = inlineLinkDestination(value, start + syntax.length);
+    if (!src) continue;
+    LABEL_REST.lastIndex = src.end;
+    const rest = LABEL_REST.exec(value);
+    const href = rest && inlineLinkDestination(value, LABEL_REST.lastIndex);
+    if (!href) continue;
+    const label = before + alt + rest[1];
+    out += `${value.slice(offset, start)}[${label.trim() ? label : "图片"}](${href.href}) ![${alt}](${src.href})`;
+    offset = href.end;
+  }
+  return out + value.slice(offset);
+}
+
 /** 拆出节点附件；网页图片转链接，描述里的本地图片保留说明和路径 */
-export function splitImages(value: string, attach = true): { text: string; images: string[] } {
+export function splitImages(input: string, attach = true): { text: string; images: string[] } {
   const images: string[] = [];
-  if (!value.includes("![")) return { text: value, images };
+  if (!input.includes("![")) return { text: input, images };
+  const value = input.includes("[![") || /\[[^\]]*!\[/.test(input) ? unwrapLinkedImages(input) : input;
   const links: { start: number; end: number }[] = [];
   const codeSpans = inlineCodeSpans(value, links);
   let linkIndex = 0;
@@ -83,16 +114,16 @@ function inlineCodeEnding(lines: string[], start: number, marker: string, prefix
   return found;
 }
 
-/** Markdown 写入的节点启用格式语法，代码块原样保留 */
+/** Markdown 写入的节点启用格式语法；代码块（幕布没有代码块节点）写成纯文本 */
 export function richOutline(nodes: ParsedNode[]): OutlineItem[] {
-  return nodes.map(({ text, note, children, inlineCode, table, images }) => {
-    const rich = inlineCode === true || !FENCED_CODE.test(text.trimStart());
-    const split = rich && !table ? splitImages(text) : { text, images: images ?? [] };
+  return nodes.map(({ text, note, children, code, table, images }) => {
+    const split = code || table ? { text, images: images ?? [] } : splitImages(text);
     return {
       text: split.text,
       ...(table && { table }),
       ...(note === undefined ? {} : { note: splitImages(note, false).text }),
-      rich,
+      rich: true,
+      ...(code && { code }),
       ...(split.images.length ? { images: split.images } : {}),
       children: richOutline(children),
     };
@@ -237,6 +268,14 @@ export function htmlToRich(html: string | undefined, docId?: string): string {
 // 不认识的 class（如 content-link、node-mention）不加标记
 const marksOf = (classes: string[]) => classes.map(marksFor).filter((marks) => marks !== undefined);
 
+/** 行内代码的写入语法：围栏比正文里最长的反引号串多一个，必要时两侧补空格 */
+function inlineCodeMarkdown(body: string): string {
+  const width = [...body.matchAll(/`+/g)].reduce((max, match) => Math.max(max, match[0].length + 1), 1);
+  const fence = "`".repeat(width);
+  const pad = /^`|`$/.test(body) || (body.startsWith(" ") && body.endsWith(" ") && /[^ ]/.test(body)) ? " " : "";
+  return fence + pad + body + pad + fence;
+}
+
 /** 拼接片段：相邻片段共有的外层标记只写一对，免得读出 **甲****{red}乙{/red}** 这种写法 */
 function joinPieces(pieces: Piece[]): string {
   const merged: Piece[] = [];
@@ -267,15 +306,7 @@ function joinPieces(pieces: Piece[]): string {
     }
     closeTo(shared);
     for (const marks of piece.marks.slice(shared)) { out += marks[0]; open.push(marks); }
-    if (piece.code) {
-      const width = [...piece.body.matchAll(/`+/g)].reduce((max, match) => Math.max(max, match[0].length + 1), 1);
-      const fence = "`".repeat(width);
-      const needsPadding = /^`|`$/.test(piece.body) || (piece.body.startsWith(" ") && piece.body.endsWith(" ") && /[^ ]/.test(piece.body));
-      const pad = needsPadding ? " " : "";
-      out += fence + pad + piece.body + pad + fence;
-    } else {
-      out += piece.body;
-    }
+    out += piece.code ? inlineCodeMarkdown(piece.body) : piece.body;
     previousTag = piece.tag === true;
   }
   closeTo(0);
@@ -369,8 +400,8 @@ interface ParsedNode {
   text: string;
   table?: string[][];
   images?: string[];
-  /** 续行去掉转义后，行内代码的末尾可能与独立围栏相同，沿用解析时的判断。 */
-  inlineCode?: true;
+  /** 围栏代码块的正文（已去掉围栏和语言标记），写成纯文本 */
+  code?: true;
   /** 紧跟在节点下的 > 引用行，作为幕布描述（与 docToMarkdown 的输出对称） */
   note?: string;
   children: ParsedNode[];
@@ -472,6 +503,15 @@ function parseTable(lines: string[], index: number, indent: number) {
   return { index, node: { text, table, ...(images.length && { images }), children: [] } };
 }
 
+/** 整段输入只是一个围栏代码块时返回正文（规则同 markdownToOutline，多行行内代码不算），否则 undefined */
+export function codeBlockText(input: string): string | undefined {
+  if (!FENCED_CODE.test(input)) return undefined;
+  // 当作列表项解析，才能沿用列表项里区分围栏和多行行内代码的规则
+  const nodes = markdownToOutline("- " + input.replace(/\r\n?|\n/g, "$&  "));
+  const [node] = nodes;
+  return nodes.length === 1 && node.code && !node.children.length && node.note === undefined ? node.text : undefined;
+}
+
 export function singleTable(input: string) {
   const lines = input.split(/(\r\n?|\n)/);
   const parsed = parseTable(lines, 0, 0);
@@ -537,8 +577,6 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
       const title = (heading[2] ?? "").replace(/(?:^|[ \t]+)#+[ \t]*$/, "").trimEnd();
       while (headings.length && headings.at(-1)!.level >= level) headings.pop();
       const node: ParsedNode = { text: title, children: [] };
-      const marker = level === 2 && indent === 0 && title.match(FENCED_CODE)?.[1];
-      if (marker && inlineCodeEnding(lines, index + 2, marker, "  ")) node.inlineCode = true;
       (headings.at(-1)?.node.children ?? roots).push(node);
       headings.push({ level, node });
       last = { indent: -1, node };
@@ -553,20 +591,37 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
     if (fence && !(item && fence[1] && inlineCodeEnding(lines, index + 2, fence[1], " ".repeat(indent + 2)))) {
       const marker = fence[1] ?? fence[2];
       const closing = new RegExp(`^[ \\t]*${marker[0]}{${marker.length},}[ \\t]*$`);
-      let code = item ? item[1] : line;
-      while (index + 2 < lines.length) {
-        code += lines[index + 1] + lines[index + 2];
-        index += 2;
-        if (closing.test(lines[index])) break;
-      }
-      const node: ParsedNode = { text: code, children: [] };
+      const start = index;
+      const column = indent + (item ? content.length - item[1].length : 0);
+      const indentOf = (text: string) => indentationWidth(text.match(/^[ \t]*/)![0]);
+      // 有结尾围栏就到结尾围栏为止（正文没按列表缩进也算）；没有时在所属列表项结束（缩进不足的非空行）处结束，顶层的延续到文末
+      let end = start + 2;
+      while (end < lines.length && !closing.test(lines[end])) end += 2;
+      const closed = end < lines.length;
+      if (closed) index = end;
+      else while (index + 2 < lines.length && !(lines[index + 2].trim() && indentOf(lines[index + 2]) < column)) index += 2;
+      // 正文按 [行, 换行, 行, …] 排列，不含围栏
+      const body = lines.slice(start + 2, closed ? index - 1 : index + 1);
+      // 只去掉 Markdown 结构带来的缩进，代码自己的缩进原样保留：结尾围栏比列表内容列多缩进不到 4 列时以它为准；
+      // 不足内容列时取正文实际的共同缩进（不超过内容列）；其余情况去掉内容列（或围栏本身缩进）以内的空白
+      const closingWidth = closed ? indentOf(lines[index]) : column;
+      const limit = closingWidth > column + 3 ? column : closingWidth >= column ? closingWidth
+        : Math.min(column, ...body.filter((text, at) => at % 2 === 0 && text.trim()).map(indentOf));
+      const dedent = (text: string) => {
+        let cut = 0;
+        while (cut < text.length && /[ \t]/.test(text[cut]) && indentationWidth(text.slice(0, cut + 1)) <= limit) cut++;
+        return text.slice(cut);
+      };
+      // 首尾空白行读出时会被裁掉，写入时一并去掉，保证读出后可原样写回
+      // shortcut: 首行开头的缩进读出时同样会被裁掉（语法里没有表示开头空白的写法），确有需要时再加转义
+      const code = body.map((text, at) => at % 2 ? text : dedent(text)).join("").replace(/^(?:[ \t]*(?:\r\n?|\n))+/, "").trimEnd();
+      const node: ParsedNode = { text: code, code: true, children: [] };
       siblings.push(node);
       if (item) list.push({ indent, node });
       last = { indent, node };
       paragraph = undefined;
     } else if (item) {
       const node: ParsedNode = { text: item[1], children: [] };
-      if (fence) node.inlineCode = true;
       siblings.push(node);
       list.push({ indent, node });
       last = { indent, node };

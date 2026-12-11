@@ -10,6 +10,17 @@ import { findNode, mentionResolver, outlineNodes, type DocumentData } from "../s
 const MENTION = '<span>建立关联 </span><span class="node-mention" id="DnUy2XWhjR" spellcheck="false" contenteditable="false" '
   + 'data-doc="43hPdWl_GC7" data-node="8AdJG1VGVR" data-text="%5B%5D"><span>标题一</span></span><span></span>';
 
+test("图片套在链接里时挂到节点，链接文字换成图片说明", () => {
+  assert.deepEqual(splitImages("[![图](/p.png)](https://site.com)"), { text: "[图](https://site.com)", images: ["/p.png"] });
+  assert.deepEqual(splitImages("前 [![](~/a.png)](https://e.org) 后 ![二](/b.png)"),
+    { text: "前 [图片](https://e.org) 后", images: ["~/a.png", "/b.png"] });
+  assert.deepEqual(splitImages("[见 ![图](/p.png) 说明](https://site.com)"), { text: "[见 图 说明](https://site.com)", images: ["/p.png"] });
+  // 描述里的本地图片不上传，说明和路径留在链接后面
+  assert.deepEqual(splitImages("[![图](/p.png)](https://site.com)", false), { text: "[图](https://site.com) 图（/p.png）", images: [] });
+  const code = "`[![图](/p.png)](https://site.com)`";
+  assert.deepEqual(splitImages(code), { text: code, images: [] });
+});
+
 test("链接网址和关联文字内的图片示例不能触发附件读取", () => {
   for (const text of ["[文档](https://example.org/![图](/tmp/a.png))", "[[说明 ![图](/tmp/a.png)]]"]) {
     assert.deepEqual(splitImages(text), { text, images: [] });

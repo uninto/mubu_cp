@@ -1,13 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { inlineCodeSpans, parseRichPrefix, renderRichText } from "../src/rich.ts";
-import { htmlToRich, markdownToOutline, richOutline, splitImages } from "../src/markdown.ts";
-
-test("Markdown 写入的节点启用格式，代码块保持原样", () => {
-  const [code, item] = richOutline(markdownToOutline("```\n**x**\n```\n- **y**"));
-  assert.equal(code.rich, false);
-  assert.equal(item.rich, true);
-});
+import { htmlToRich, splitImages } from "../src/markdown.ts";
 
 // 期望的 HTML 取自幕布网页编辑器实际保存的节点数据
 const noMention = () => { throw new Error("不应解析关联"); };

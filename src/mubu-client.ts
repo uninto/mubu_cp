@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { imageSize } from "./images.ts";
 import { isTable, readTable, renderTable } from "./table.ts";
 import {
-  htmlToRich, htmlToText, IMAGE_HOST, plainText, indentNodeContent, singleTable, nodeContentToMarkdown, splitImages,
+  htmlToRich, htmlToText, IMAGE_HOST, plainText, indentNodeContent, singleTable, codeBlockText, nodeContentToMarkdown, splitImages,
   type MubuImage, type MubuNode, type OutlineItem,
 } from "./markdown.ts";
 import { parseRichPrefix, randomId, renderRichText, taskDate, type MentionTarget, type RichPrefix } from "./rich.ts";
@@ -359,11 +359,14 @@ interface PreparedNode {
   children: PreparedNode[];
 }
 
+/** 正文按格式语法转换；代码块正文原样写入 */
+const richText = (item: OutlineItem) => item.rich === true && !item.code;
+
 function prepareNode(item: OutlineItem): PreparedNode {
   return {
     id: randomId(),
     item,
-    prefix: item.rich ? parseRichPrefix(item.text) : { text: item.text },
+    prefix: richText(item) ? parseRichPrefix(item.text) : { text: item.text },
     children: (item.children ?? []).map(prepareNode),
   };
 }
@@ -378,7 +381,7 @@ function buildNode({ id, item, prefix, children }: PreparedNode, resolve: (label
     taskStatus: prefix.taskStatus ?? (date ? 1 : 0),
     ...date,
     text: item.table ? renderTable(item.table)
-      : item.rich ? renderRichText(prefix.text, label => resolve(label, id)) : asHtml(prefix.text),
+      : richText(item) ? renderRichText(prefix.text, label => resolve(label, id)) : asHtml(prefix.text),
     modified: Date.now(),
     children: children.map((child) => buildNode(child, resolve, pending)),
   };
@@ -462,7 +465,7 @@ function lazyLabelIndex(existing: MubuNode[], prepared: PreparedNode[]) {
       const labels = new Map([...saved].map(([label, ids]) => [label, [...ids]]));
       const walkPrepared = (nodes: PreparedNode[]) => nodes.forEach((node) => {
         const label = node.item.table ? node.item.table.map(row => row.join("\t")).join("\n")
-          : htmlToText(node.item.rich ? renderRichText(node.prefix.text, draftLabel) : asHtml(node.prefix.text));
+          : htmlToText(richText(node.item) ? renderRichText(node.prefix.text, draftLabel) : asHtml(node.prefix.text));
         addLabel(labels, label.trim(), node.id);
         walkPrepared(node.children);
       });
@@ -516,7 +519,7 @@ export async function validateNewOutline(outline: OutlineItem[]): Promise<Map<st
   const validateNode = ({ id, item, prefix, children }: PreparedNode) => {
     if (item.rich) {
       taskDate(prefix);
-      if (!item.table) renderRichText(prefix.text, label => resolve(label, id));
+      if (!item.table && !item.code) renderRichText(prefix.text, label => resolve(label, id));
       if (item.note) renderRichText(item.note, resolve);
     }
     for (const src of item.images ?? []) {
@@ -571,7 +574,7 @@ export async function appendOutlineNodes(
   const texts: string[] = [];
   const collect = (items: PreparedNode[]) => items.forEach(({ item, prefix, children }) => {
     if (item.rich) {
-      if (!item.table && prefix.text.includes("[[")) texts.push(prefix.text);
+      if (!item.table && !item.code && prefix.text.includes("[[")) texts.push(prefix.text);
       if (item.note?.includes("[[")) texts.push(item.note);
     }
     collect(children);
@@ -627,9 +630,10 @@ function walkNodes(nodes: MubuNode[], visit: (found: FoundNode) => void, path: (
 }
 
 // 修改、删除事件按 id 提交，节点没有 id 时无法安全修改
-function requireId(node: MubuNode): string {
-  if (!node.id) throw new Error("目标节点没有 ID，无法安全修改，请在幕布网页里操作");
-  return node.id;
+function requireId(node: MubuNode, role = "目标节点", action = "无法安全修改，请在幕布网页里操作"): string {
+  if (node.id) return node.id;
+  const label = (plainText(node.text) ?? "").trim().replace(/\s+/g, " ");
+  throw new Error(`${role}${label ? `「${label.length > 30 ? label.slice(0, 30) + "…" : label}」` : ""}没有 ID，${action}`);
 }
 
 function nodeTargetVariants({ node, path }: FoundNode, docId?: string, rich?: string): string[] {
@@ -733,14 +737,16 @@ export async function updateNode(docId: string, target: string, text: string, no
   const input = text.trim();
   const parsed = singleTable(input);
   const table = parsed?.table;
-  const { text: body, images: sources = [] } = parsed ?? splitImages(input);
-  const prefix = parseRichPrefix(body);
+  // 代码块正文原样写入：不解析开头标记、格式、关联和图片
+  const code = parsed ? undefined : codeBlockText(input);
+  const { text: body, images: sources = [] } = parsed ?? (code === undefined ? splitImages(input) : { text: code });
+  const prefix: RichPrefix = code === undefined ? parseRichPrefix(body) : { text: code };
   const date = taskDate(prefix);
   const description = note === undefined ? undefined : splitImages(note, false).text;
-  const resolve = await resolveMentions(docId, nodes, [], [table ? undefined : prefix.text, description]);
+  const resolve = await resolveMentions(docId, nodes, [], [table || code !== undefined ? undefined : prefix.text, description]);
   const updated: Record<string, unknown> = {
     id,
-    text: table ? renderTable(table) : renderRichText(prefix.text, label => resolve(label, id)),
+    text: table ? renderTable(table) : code !== undefined ? asHtml(code) : renderRichText(prefix.text, label => resolve(label, id)),
     taskStatus: prefix.taskStatus ?? (date ? 1 : 0),
     heading: prefix.heading ?? 0,
     emoji: prefix.emoji ?? "",
@@ -770,11 +776,12 @@ export async function deleteNode(docId: string, target: string, memberId: string
   const { version, nodes } = await loadOutline(docId);
   const { node, path, parentId, index } = findNode(nodes, target, docId);
   const subtreeIds = new Set<string>();
-  walkNodes([node], ({ node: child }) => { subtreeIds.add(requireId(child)); });
+  walkNodes([node], ({ node: child }) => { subtreeIds.add(requireId(child, child === node ? "目标节点" : "要删除的子节点")); });
   const seen = new Set<string>();
   const retained = new Set<string>();
   walkNodes(nodes, ({ node: current }) => {
-    const id = requireId(current);
+    // 回读核对要按 ID 确认其余节点都还在，所以整篇都需要 ID。
+    const id = requireId(current, "文档中的节点", "无法核对删除结果，请在幕布网页里删除");
     if (!subtreeIds.has(id)) {
       retained.add(id);
       return;
@@ -787,7 +794,7 @@ export async function deleteNode(docId: string, target: string, memberId: string
     name: "delete", deleted: [{ parentId, index, node, path }],
   });
   walkNodes(saved.nodes, ({ node: savedNode }) => {
-    const id = requireId(savedNode);
+    const id = requireId(savedNode, "回读的节点", "无法确认删除结果，请检查文档");
     retained.delete(id);
     if (subtreeIds.has(id)) throw new Error(`未确认节点已删除（回读仍有 ID ${id}），请检查文档后再重试`);
   });

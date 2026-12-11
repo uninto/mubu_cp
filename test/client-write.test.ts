@@ -324,7 +324,7 @@ test("删除回读不能把异常大纲解释为删除成功", async (t) => {
   let saved: object;
   for (saved of [{ baseVersion: 7, definition: "[]" }, { baseVersion: 0, definition: { other: 42 } },
     { baseVersion: 8, definition: { nodes: [{}] } }]) {
-    await assert.rejects(deleteNode("D", "id:A", "U"), /格式不认识|没有 ID/);
+    await assert.rejects(deleteNode("D", "id:A", "U"), /格式不认识|回读的节点.*没有 ID/);
   }
   saved = { baseVersion: 8, definition: "{}" };
   assert.deepEqual(await deleteNode("D", "id:A", "U"), { version: 8, removed: 1 });
@@ -359,7 +359,10 @@ test("删除回读核对全部后代和版本，版本缺失时仍允许确认",
   priorNodes = [parent, { id: "C", text: "<span>重复子节点</span>", children: [child] }];
   await assert.rejects(deleteNode("D", "id:A", "U"), /ID.*B.*重复/);
   priorNodes = [parent, { text: "<span>无 ID</span>" }];
-  await assert.rejects(deleteNode("D", "id:A", "U"), /没有 ID/);
+  // 提示指出缺 ID 的是哪个节点，不能误报目标节点
+  await assert.rejects(deleteNode("D", "id:A", "U"), (error: Error) => /「无 ID」没有 ID/.test(error.message) && !/目标节点/.test(error.message));
+  priorNodes = [{ ...parent, children: [{ text: "<span>无 ID 子节点</span>" }] }];
+  await assert.rejects(deleteNode("D", "id:A", "U"), /要删除的子节点「无 ID 子节点」没有 ID/);
   assert.equal(writes, 3, "节点 ID 缺失或重复时不能提交删除");
 });
 

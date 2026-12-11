@@ -133,18 +133,7 @@ test("多行行内代码包含不同长度的反引号也不吞掉同级节点�
   }
 });
 
-test("有独立结束围栏时，示例中的反引号和附件语法都是纯文本", () => {
-  const code = "```md\n  示例 ```\n  ![示意图](/tmp/demo.png)\n  ```";
-  for (const prefix of ["", "- "]) {
-    const [item, next] = richOutline(markdownToOutline(prefix + code + "\n- 后文"));
-    assert.equal(item.text, code);
-    assert.equal(item.rich, false);
-    assert.equal(item.images, undefined);
-    assert.equal(next.text, "后文");
-  }
-});
-
-test("行内代码末尾换行后保留格式和原文，独立围栏仍为纯文本", () => {
+test("行内代码末尾换行后保留格式和原文", () => {
   for (const body of ["第一行\n包含``符号\n", "首行\n```示例\n\n", "第一行\n包含``符号\n   "]) {
     const text = `<span class="codespan">${body}</span>`;
     const markdown = docToMarkdown("T", [{ text, children: [{ text, note: "说明" }, { text: "同级" }] }]);
@@ -156,16 +145,6 @@ test("行内代码末尾换行后保留格式和原文，独立围栏仍为纯�
       assert.equal(renderRichText(item.text, () => assert.fail("没有关联")), text);
     }
   }
-  const [literal] = richOutline(markdownToOutline("- ```第一行\n  包含``符号\n  ```"));
-  assert.equal(literal.rich, false);
-});
-
-test("未闭合的代码围栏里出现反引号示例不启用附件", () => {
-  const code = "```md\n  示例 ```\n  ![示意图](/tmp/demo.png)";
-  const [item] = richOutline(markdownToOutline("- " + code));
-  assert.equal(item.text, code);
-  assert.equal(item.rich, false);
-  assert.equal(item.images, undefined);
 });
 
 test("无正文的待办和备注节点单独输出，描述写回原节点", () => {
