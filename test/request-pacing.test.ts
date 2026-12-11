@@ -54,22 +54,25 @@ test("写请求等之前的读请求完成，之后的读请求等写请求完�
   assert.deepEqual(log, ["开始 get", "结束 get", "开始 events", "结束 events", "开始 search", "结束 search"]);
 });
 
-test("图片和 API 共享限流，遇到 429 时停止剩余附件和写入，遵守 Retry-After", async t => {
+test("附件图片并发读取；遇到 429 后不再发出排队的附件和写入，遵守 Retry-After", async t => {
   let now = Date.now();
   t.mock.method(Date, "now", () => now);
   const calls: string[] = [];
   t.mock.method(globalThis, "fetch", async (url: string) => {
     const path = new URL(url).pathname;
     calls.push(path);
-    if (path === "/a.png") return new Response("slow", { status: 429, headers: { "Retry-After": "120" } });
+    if (path.endsWith(".png")) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      return new Response("slow", { status: 429, headers: { "Retry-After": "120" } });
+    }
     return Response.json({ code: 0, data: { baseVersion: 0 } });
   });
-  await assert.rejects(appendOutlineNodes("D", [
-    { text: "图", images: [IMAGE_HOST + "a.png", IMAGE_HOST + "b.png"] },
-  ], "M"), /429/);
+  const images = Array.from({ length: 8 }, (_, index) => IMAGE_HOST + index + ".png");
+  await assert.rejects(appendOutlineNodes("D", [{ text: "图", images }], "M"), /429/);
   now += 119_000;
   await assert.rejects(apiPost("/blocked"), /429/);
-  assert.deepEqual(calls, ["/v3/api/document/edit/get", "/a.png"]);
+  // 已发出的 6 张照常返回，排队的 2 张和写入都没有发出。
+  assert.deepEqual(calls, ["/v3/api/document/edit/get", ...images.slice(0, 6).map(src => new URL(src).pathname)]);
   now += 1000;
   await apiPost("/manual");
   assert.equal(calls.at(-1), "/manual");

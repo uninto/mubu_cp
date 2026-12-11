@@ -26,7 +26,7 @@ const restoreEscapes = (value: string) =>
   value.replace(/[-]/g, (char) => String.fromCharCode(char.charCodeAt(0) - 0xe000));
 export const unescapeMarkdown = (value: string) => value.replace(ESCAPE, "$1");
 
-const escapeHtml = (value: string) =>
+export const escapeHtml = (value: string) =>
   value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 const escapeAttr = (value: string) => escapeHtml(value).replaceAll('"', "&quot;");
 // 幕布编辑区是 white-space: pre-wrap，换行存原样 \n；写 <br> 会被网页编辑器丢掉

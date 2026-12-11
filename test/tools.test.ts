@@ -149,7 +149,7 @@ test("根目录和空 ID 不能作改名、移动的源文件夹", async (t) => 
   const calls: string[] = [];
   stubApi(t, (path) => { calls.push(path); return {}; });
   for (const id of ["0", ""]) {
-    await assert.rejects(handlers.get("mubu_rename_folder")!({ folder_id: id, name: "新名称" }));
+    await assert.rejects(handlers.get("mubu_rename")!({ type: "folder", id, name: "新名称" }));
     await assert.rejects(handlers.get("mubu_move")!({ type: "folder", id, target_folder_id: "0" }));
   }
   assert.deepEqual(calls, []);
@@ -293,4 +293,20 @@ test("从创建到修改、读取：描述里的本地图片保留说明和路�
   assert.match(nodes[0].note!, /href="https:\/\/example\.org\/figure\.png"/);
   const read = await handlers.get("mubu_get_doc")!({ doc_id: "D" });
   assert.match(read.content[0].text, /定稿\n  > .*最终图\.png.*\[网页\]\(https:\/\/example\.org\/figure\.png\)/);
+});
+
+test("mubu_rename 按类型调用文档或文件夹的重命名接口", async t => {
+  const posts: [string, unknown][] = [];
+  stubApi(t, (path, body) => {
+    posts.push([path, body]);
+    if (path.endsWith("/edit/get")) return { name: "旧文档" };
+    if (path.endsWith("/list/get")) return { dir: [{ id: "F" }] };
+    return {};
+  });
+  assert.equal((await handlers.get("mubu_rename")!({ type: "doc", id: "D", name: "新文档" })).content[0].text, "文档已重命名为：新文档");
+  assert.equal((await handlers.get("mubu_rename")!({ type: "folder", id: "F", name: "新目录" })).content[0].text, "文件夹已重命名为：新目录");
+  assert.deepEqual(posts.filter(([path]) => path.includes("rename")), [
+    ["/v3/api/list/rename_doc", { documentId: "D", name: "新文档" }],
+    ["/v3/api/list/rename_folder", { id: "F", folderId: "F", name: "新目录" }],
+  ]);
 });

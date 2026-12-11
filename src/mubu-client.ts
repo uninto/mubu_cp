@@ -2,9 +2,9 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { imageSize } from "./images.ts";
-import { isTable, readTable, renderTable, TableError } from "./table.ts";
+import { isTable, readTable, renderTable } from "./table.ts";
 import {
-  htmlToRich, htmlToText, IMAGE_HOST, indentNodeContent, singleTable, nodeContentToMarkdown, splitImages,
+  htmlToRich, htmlToText, IMAGE_HOST, plainText, indentNodeContent, singleTable, nodeContentToMarkdown, splitImages,
   type MubuImage, type MubuNode, type OutlineItem,
 } from "./markdown.ts";
 import { parseRichPrefix, randomId, renderRichText, taskDate, type MentionTarget, type RichPrefix } from "./rich.ts";
@@ -64,9 +64,11 @@ export interface DocumentData {
   directory?: { name?: string }[];
 }
 
-export interface Definition {
+interface Definition {
   nodes?: MubuNode[];
 }
+
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -239,7 +241,7 @@ export async function ensureDoc(docId: string): Promise<void> {
   try {
     outlineNodes(data);
   } catch (error) {
-    throw new Error(`无法确认文档 ${docId} 存在：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    throw new Error(`无法确认文档 ${docId} 存在：${errorMessage(error)}`, { cause: error });
   }
 }
 
@@ -251,7 +253,7 @@ export async function ensureDeletable(docIds: string[], folderIds: string[]): Pr
   ];
   const problems = (await Promise.allSettled(checks.map(({ pending }) => pending)))
     .flatMap((result, i) => result.status === "rejected"
-      ? [`${checks[i].label}：${result.reason instanceof Error ? result.reason.message : String(result.reason)}`]
+      ? [`${checks[i].label}：${errorMessage(result.reason)}`]
       : []);
   if (problems.length) throw new Error(`未删除任何一项，以下对象无法确认存在：\n${problems.join("\n")}`);
 }
@@ -310,11 +312,9 @@ async function readLocalImage(src: string): Promise<LocalImage> {
 async function loadImages(sources: string[], validatedImages?: Map<string, LocalImage>): Promise<Map<string, ImageFile>> {
   const files = new Map<string, ImageFile>();
   const local = new Map<string, LocalImage>();
-  for (const src of new Set(sources)) {
-    if (!src.startsWith(IMAGE_HOST)) {
-      local.set(src, validatedImages?.get(src) ?? await readLocalImage(src));
-      continue;
-    }
+  const unique = [...new Set(sources)];
+  // 幕布图片是读请求，交给队列并发；遇到 429 时排队中的请求不会发出。
+  const remote = Promise.allSettled(unique.filter(src => src.startsWith(IMAGE_HOST)).map(async src => {
     const size = await request(src, {}, async resp => {
       if (!resp.ok) {
         await resp.text();
@@ -322,7 +322,15 @@ async function loadImages(sources: string[], validatedImages?: Map<string, Local
       }
       return imageSize(new Uint8Array(await resp.arrayBuffer()));
     });
-    files.set(src, { uri: src.slice(IMAGE_HOST.length), ...size });
+    return [src, { uri: src.slice(IMAGE_HOST.length), ...size }] as const;
+  }));
+  for (const src of unique) {
+    if (!src.startsWith(IMAGE_HOST)) local.set(src, validatedImages?.get(src) ?? await readLocalImage(src));
+  }
+  // 等全部已发出的请求返回再报错，工具结束后不留在途请求。
+  for (const result of await remote) {
+    if (result.status === "rejected") throw result.reason;
+    files.set(...result.value);
   }
   for (const [src, { bytes, size }] of local) {
     const data = await apiPost<{ fileId?: string } | null>("/v3/api/document/upload_img_base64", { data: bytes.toString("base64") });
@@ -416,15 +424,7 @@ function addLabel(index: Map<string, string[]>, label: string, id: string) {
   else index.set(label, [id]);
 }
 
-function searchableText(node: MubuNode) {
-  try {
-    return htmlToText(node.text).trim();
-  } catch (error) {
-    // get_doc 对无法转换的表格只显示警告，它没有可用于定位或关联的正文。
-    if (error instanceof TableError) return;
-    throw error;
-  }
-}
+const searchableText = (node: MubuNode) => plainText(node.text)?.trim();
 
 function labelIndex(nodes: MubuNode[] = [], index = new Map<string, string[]>()) {
   for (const node of nodes) {
@@ -595,7 +595,7 @@ export async function appendOutlineNodes(
     await postEvents(docId, version, memberId, [{ name: "create", created }]);
   } catch (error) {
     if (error instanceof MubuRejection) throw error;
-    status = `结果未知（${error instanceof Error ? error.message : String(error)}）`;
+    status = `结果未知（${errorMessage(error)}）`;
   }
   try {
     const saved = await readDocument(docId);
@@ -606,12 +606,12 @@ export async function appendOutlineNodes(
     }
     return savedVersion(saved);
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
+    const reason = errorMessage(error);
     throw new Error(`文档 ${docId} 的新增请求${status}，回读未确认：${reason}。请先检查节点 ID ${created.map(({ node }) => node.id).join("、")} 再重试`, { cause: error });
   }
 }
 
-export interface FoundNode {
+interface FoundNode {
   node: MubuNode;
   path: (string | number)[];
   parentId: string | null;
@@ -632,9 +632,9 @@ function requireId(node: MubuNode): string {
   return node.id;
 }
 
-function nodeTargetVariants({ node, path }: FoundNode, docId?: string): string[] {
+function nodeTargetVariants({ node, path }: FoundNode, docId?: string, rich?: string): string[] {
   const depth = path.filter((part) => part === "children").length;
-  const content = nodeContentToMarkdown(node, docId).trim();
+  const content = nodeContentToMarkdown(node, docId, rich).trim();
   const table = isTable(node.text);
   const indented = indentNodeContent(content, depth, table);
   if (table) return [content, indented];
@@ -674,7 +674,9 @@ export function findNode(nodes: MubuNode[], target: string, docId?: string): Fou
       const { node } = found;
       const plain = searchableText(node);
       if (plain === undefined) return;
-      const variants = [plain, htmlToRich(node.text, docId).trim(), ...nodeTargetVariants(found, docId)];
+      // 节点 HTML 只转换一次，按文字定位时要遍历整篇文档。
+      const rich = htmlToRich(node.text, docId).trim();
+      const variants = [plain, rich, ...nodeTargetVariants(found, docId, rich)];
       if (variants.includes(wanted)) {
         hits.push(found);
       } else if (variants.some(value => value.startsWith(wanted + "\n"))) {
@@ -706,14 +708,14 @@ async function submitAndRead(docId: string, id: string, version: number, memberI
     await postEvents(docId, version, memberId, [event]);
   } catch (error) {
     if (error instanceof MubuRejection) throw error;
-    const reason = error instanceof Error ? error.message : String(error);
+    const reason = errorMessage(error);
     throw new Error(`文档 ${docId} 变更结果未知：${reason}。请先核对节点 ${id} 再重试`, { cause: error });
   }
   try {
     const saved = await readDocument(docId);
     return { nodes: outlineNodes(saved), version: savedVersion(saved) };
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
+    const reason = errorMessage(error);
     throw new Error(`文档 ${docId} 变更已提交，节点 ${id} 回读未确认：${reason}。请先核对节点再重试`, { cause: error });
   }
 }

@@ -9,10 +9,10 @@
 
 import { McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { registerTools } from "./src/tools.ts";
+import { INSTRUCTIONS, registerTools } from "./src/tools.ts";
 
 serveStdio(() => {
-  const server = new McpServer({ name: "mubu_cp", version: "1.0.0" }, { capabilities: { tools: {} } });
+  const server = new McpServer({ name: "mubu_cp", version: "1.0.0" }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
   registerTools(server);
   return server;
 });

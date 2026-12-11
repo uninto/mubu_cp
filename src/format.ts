@@ -1,6 +1,5 @@
 // 工具输出的格式化：控制返回给 AI 的上下文大小
-import { htmlToText, type MubuNode } from "./markdown.ts";
-import { TableError } from "./table.ts";
+import { plainText, type MubuNode } from "./markdown.ts";
 
 function splitsSurrogatePair(text: string, offset: number): boolean {
   const left = text.charCodeAt(offset - 1);
@@ -25,24 +24,14 @@ export function pageText(text: string, offset: number, size: number): string {
 }
 
 /** 搜索接口返回的单条结果，只取摘要用到的字段 */
-export interface SearchHit {
+interface SearchHit {
   snippet?: string;
   nodes?: MubuNode[];
 }
 
-// 无法转换的表格没有可用正文，跳过它，不让整次搜索失败。
-function nodeText(html: string | undefined) {
-  try {
-    return htmlToText(html);
-  } catch (error) {
-    if (error instanceof TableError) return;
-    throw error;
-  }
-}
-
 // 取命中词附近约 100 字作为搜索摘要
 export function searchExcerpt(result: SearchHit, terms: string[]): string {
-  const snippets = [result.snippet, ...(result.nodes ?? []).map((node) => nodeText(node.text))]
+  const snippets = [result.snippet, ...(result.nodes ?? []).map((node) => plainText(node.text))]
     .filter((text): text is string => Boolean(text)).map((text) => text.replace(/\s+/g, " ").trim());
   for (const text of snippets) {
     const lower = text.toLowerCase();

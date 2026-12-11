@@ -128,6 +128,16 @@ export interface MubuImage {
 
 const ENTITIES: Record<string, string> = { nbsp: " ", lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" };
 
+/** 纯文本；无法转换的表格没有可用正文，返回 undefined（读取时只显示警告） */
+export function plainText(html: string | undefined): string | undefined {
+  try {
+    return htmlToText(html);
+  } catch (error) {
+    if (error instanceof TableError) return;
+    throw error;
+  }
+}
+
 export function htmlToText(html: string | undefined): string {
   if (!html) return "";
   const rows = readTable(html);
@@ -280,8 +290,7 @@ interface MarkdownOptions {
 }
 
 /** 节点自己的显示内容，供读取与按文字定位共用 */
-export function nodeContentToMarkdown(node: MubuNode, docId?: string): string {
-  const text = htmlToRich(node.text, docId).trim();
+export function nodeContentToMarkdown(node: MubuNode, docId?: string, text = htmlToRich(node.text, docId).trim()): string {
   // 开头标记与写入语法一致：{h1}-{h3} 标题、{emoji:X} 图标、taskStatus 1 = [ ] 待办, 2 = [x] 已完成、{due:} {remind:} 日期提醒
   const task = ({ 1: "[ ] ", 2: "[x] " } as Record<number, string>)[node.taskStatus ?? 0] ?? "";
   const heading = node.heading ? `{h${node.heading}} ` : "";

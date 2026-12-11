@@ -18,6 +18,7 @@ import {
   readDocument,
   validateNewOutline,
   type CreatedEntry,
+  type ListEntry,
   type ListResult,
   type SearchEntry,
   type SearchResult,
@@ -30,27 +31,27 @@ const SEARCH_LIMIT = 20;
 const READ_ONLY = { readOnlyHint: true };
 const ADDITIVE = { destructiveHint: false };
 
+const entryLine = (icon: string, entry: ListEntry) => `${icon} ${entry.id} | ${entry.name} | ${formatDate(entry.updateTime)}`;
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }] });
 
 const docId = z.string().describe("文档 ID");
-const parentFolderId = z.string().optional().describe("父文件夹 ID，根目录填 0");
-// markdown 模式的格式语法，实现见 rich.ts
-const RICH_SYNTAX = "；markdown 时支持幕布格式：**加粗** *斜体* ***粗斜体*** ~~删除~~ `代码` [=挖空=] <u>下划线</u> ==黄色高亮== "
-  + "{bg-red|grey|olive|blue|pink|cyan}背景色{/bg-同色} {red|yellow|green|blue|purple}文字颜色{/同色} "
-  + "[文字](https://…) [[本文档里同名节点]] [[文档ID#别的文档里同名节点]] 关联（节点文字须完全相同且唯一）；"
-  + "#标签（# 前是开头、空白、标点或汉字，标签到空白或标点为止，如 #待办 中文#标签；C# 不算）；"
-  + "节点开头可写 {h1}-{h3} 标题、{emoji:💡} 图标、[ ] / [x] 待办（花括号标记可连写，[ ] / [x] 后须有空格）；"
-  + "待办日期写 {due:2026-01-31} 或 {due:2026-01-31 09:30}（本机时区，没写 [ ] 时自动成为待办），"
-  + "可再加提醒 {remind:类型}：带时间的 on_target_time before_5_min before_10_min before_30_min before_1_hour before_2_hour before_1_day before_2_day，"
-  + "只有日期的 day_09_00 before_1_day_09_00 before_2_day_09_00 before_3_day_09_00 before_7_day_09_00；"
-  + "新建或追加时，节点下一行缩进写 > 文字 作为描述，修改时单独传 note；Markdown 表格写入为一张可编辑的幕布原生表格，单元格按纯文本处理，竖线和反引号前加反斜杠；"
-  + "表格节点标记写在表头首个竖线前，读出的幕布图片保留在末行最后一个竖线后；"
-  + "![说明](/本地绝对路径或~/路径) 上传图片挂到节点（PNG/JPEG/GIF），get_doc 读出的幕布图片网址可原样写回，外部图片网址转成链接；"
-  + "描述中的网络图片转成链接，本地图片保留说明和路径文字；"
-  + "格式可以嵌套，链接和关联也可以套格式（如 **[[节点]]**）；"
-  + "要写字面符号时在前面加反斜杠，如 \\*\\* \\[[ \\# \\\\，读取结果里的字面符号也带反斜杠";
-const TARGET = "要{action}的节点：照抄 mubu_get_doc 输出里该节点的完整文字（纯文字也可），必须在文档里唯一；"
-  + "重名或与多行节点开头相同时用 mubu_get_doc 的 include_ids 拿到 ID，写 id:XXXX";
+const parentFolderId = z.string().optional().describe("父文件夹 ID，默认根目录 0");
+const TARGET = "目标节点：照抄 mubu_get_doc 中该节点的完整文字（纯文字也可），须在文档内唯一；重名时写 id:XXXX（mubu_get_doc 开 include_ids 可得）";
+const CONTENT_FORMAT = "text（默认，原样写成一个节点）或 markdown（多级大纲与幕布格式，语法见服务器说明）";
+
+/** 服务器说明：使用流程与格式语法只写这一处，工具描述保持简短。语法实现见 rich.ts、markdown.ts */
+export const INSTRUCTIONS = `幕布（mubu.com）大纲笔记。文档和文件夹 ID 从 mubu_list_docs、mubu_search、mubu_recent 获得，根目录 ID 为 0。
+改节点：先 mubu_get_doc 读取，再照抄节点文字作 target；同名节点开 include_ids 后用 id:XXXX。写入后都会回读确认，提示“未确认”时先读文档核对，不要直接重试。
+
+格式语法（content_format=markdown 时写入；mubu_get_doc 按同一语法读出，可原样写回）：
+- 结构：缩进列表即父子节点；节点下一行缩进写“> 文字”作描述；代码块原样保留；Markdown 表格写成幕布原生表格，单元格为纯文本，| 和 \` 前加 \\，开头标记写在表头首个 | 前。
+- 行内：**粗** *斜* ***粗斜*** ~~删除~~ \`代码\` [=挖空=] <u>下划线</u> ==高亮== {red|yellow|green|blue|purple}字色{/同色} {bg-red|grey|olive|blue|pink|cyan}背景{/bg-同色}，可嵌套，如 **[[节点]]**。
+- 链接与关联：[文字](https://…)；[[本文档节点文字]]、[[文档ID#节点文字]]，目标文字须完全相同且唯一。
+- 标签：#标签，# 前须是开头、空白、标点或汉字，到空白或标点为止（C# 不算）。
+- 节点开头标记，可连写：{h1}-{h3} 标题，{emoji:💡} 图标，“[ ] ”/“[x] ”待办，{due:2026-01-31} 或 {due:2026-01-31 09:30} 截止（本机时区，自动成为待办），{remind:类型} 提醒。
+  带时间的提醒：on_target_time before_5_min before_10_min before_30_min before_1_hour before_2_hour before_1_day before_2_day；只有日期的：day_09_00 before_1_day_09_00 before_2_day_09_00 before_3_day_09_00 before_7_day_09_00。
+- 图片：![说明](/绝对路径或~/路径) 上传 PNG/JPEG/GIF 挂到节点；读出的幕布图片网址可原样写回；外部图片转为链接。描述里的图片不上传：网络图片转链接，本地图片保留为文字。
+- 字面符号前加 \\，如 \\*\\* \\[[ \\# \\\\；读出结果中的字面符号同样带 \\。`;
 const contentFormat = z.enum(["text", "markdown"]).optional();
 
 function checkLists(name: string, ...groups: unknown[]) {
@@ -65,31 +66,26 @@ function checkLists(name: string, ...groups: unknown[]) {
 
 export function registerTools(server: McpServer): void {
   server.registerTool("mubu_list_docs", {
-    description: "列出指定目录下的幕布文件夹和文档，返回各项的 ID",
+    description: "列出文件夹内的子文件夹和文档：ID | 名称 | 更新日期",
     annotations: READ_ONLY,
     inputSchema: z.object({
-      folder_id: z.string().optional().describe("文件夹 ID，不填则列根目录"),
+      folder_id: z.string().optional().describe("文件夹 ID，默认根目录"),
     }),
   }, async ({ folder_id }) => {
     const data = await listFolder(folder_id);
     checkLists("目录列表", data?.folders, data?.documents);
-    const folders = (data.folders || []).map((folder) => ({ ...folder, type: "folder" }));
-    const docs = (data.documents || []).map((doc) => ({ ...doc, type: "doc" }));
-    const lines = [...folders, ...docs].map((d) =>
-      `${d.type === "folder" ? "📁" : "📄"} ${d.id} | ${d.name} | ${formatDate(d.updateTime)}`
-    );
+    const lines = [...(data.folders ?? []).map(folder => entryLine("📁", folder)), ...(data.documents ?? []).map(doc => entryLine("📄", doc))];
     return text(lines.join("\n") || "空");
   });
 
   server.registerTool("mubu_get_doc", {
-    description: `读取幕布文档内容，转为 Markdown，可附带所在目录；超过 ${DOC_PAGE_CHARS} 字符分页返回。`
-      + "格式按写入语法输出（如 **加粗** [=挖空=] {h2} [ ]），原生表格返回 Markdown，修改时传整张表格。无法转换的表格显示警告，请在幕布网页查看和修改",
+    description: `读取文档为 Markdown（与写入同一语法），超过 ${DOC_PAGE_CHARS} 字符分页；表格节点修改时传整张表格，无法转换的表格只显示警告`,
     annotations: READ_ONLY,
     inputSchema: z.object({
       doc_id: docId,
-      include_directory: z.boolean().optional().describe("是否同时返回所在目录，默认 false"),
-      include_ids: z.boolean().optional().describe("每个节点行尾附 <!-- id:XXXX -->，默认 false；有重名节点要修改或删除时打开"),
-      offset: z.number().int().optional().describe("从第几个字符开始读，默认 0；截断时返回值会给出下一页的 offset"),
+      include_directory: z.boolean().optional().describe("附上所在目录路径"),
+      include_ids: z.boolean().optional().describe("行尾附 <!-- id:XXXX -->，定位同名节点时用"),
+      offset: z.number().int().optional().describe("分页起点，取上一页末尾提示的值"),
     }),
   }, async ({ doc_id, include_directory, include_ids, offset = 0 }) => {
     if (offset < 0) throw new Error("offset 必须是非负整数");
@@ -107,10 +103,10 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_search", {
-    description: `全文搜索幕布文档和文件夹，标题匹配优先，最多返回 ${SEARCH_LIMIT} 条`,
+    description: `全文搜索文档和文件夹，标题匹配优先，最多 ${SEARCH_LIMIT} 条`,
     annotations: READ_ONLY,
     inputSchema: z.object({
-      query: z.string().describe("搜索关键词；多个词用空格分隔时返回同时包含所有词的结果"),
+      query: z.string().describe("关键词，空格分隔的多个词须同时命中"),
     }),
   }, async (args) => {
     const query = args.query.trim().replace(/\s+/g, " ");
@@ -154,7 +150,7 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_recent", {
-    description: "最近编辑的文档",
+    description: "最近编辑的 20 篇文档",
     annotations: READ_ONLY,
   }, async () => {
     // 实测该接口忽略 page / pageSize（pageSize 3 也返回全部 13 篇，page 2 与 page 1 相同），一次即返回所有文档
@@ -162,25 +158,24 @@ export function registerTools(server: McpServer): void {
     checkLists("最近文档列表", data?.documents);
     const docs = data.documents ?? [];
     docs.sort((a, b) => (b.updateTime || 0) - (a.updateTime || 0));
-    const lines = docs.slice(0, 20).map((d) => `📄 ${d.id} | ${d.name} | ${formatDate(d.updateTime)}`);
+    const lines = docs.slice(0, 20).map(doc => entryLine("📄", doc));
     return text(lines.join("\n") || "空");
   });
 
   server.registerTool("mubu_create_doc", {
-    description: "新建文档，可将初始 Markdown 转为多级大纲",
+    description: "新建文档，可带初始内容",
     annotations: ADDITIVE,
     inputSchema: z.object({
       folder_id: parentFolderId,
       name: z.string().describe("文档标题"),
-      content: z.string().optional().describe("初始内容（可选）"),
-      content_format: contentFormat.describe(`初始内容格式，默认 text${RICH_SYNTAX}`),
+      content: z.string().optional().describe("初始内容"),
+      content_format: contentFormat.describe(CONTENT_FORMAT),
     }),
   }, async ({ folder_id, name, content, content_format = "text" }) => {
     const outline: OutlineItem[] = content_format === "markdown" ? richOutline(markdownToOutline(content ?? ""))
       : content ? [{ text: content }] : [];
     const localImages = content_format === "markdown" ? await validateNewOutline(outline) : undefined;
-    const memberId = outline.length ? await collaborationMemberId() : null;
-    await ensureFolder(folder_id || "0");
+    const [memberId] = await Promise.all([outline.length ? collaborationMemberId() : null, ensureFolder(folder_id || "0")]);
     const data = await apiPost<CreatedEntry | null>("/v3/api/list/create_doc", { folderId: folder_id || "0", name });
     const id = data?.doc?.id || data?.id;
     if (!id) throw new Error("幕布未返回新文档 ID，无法确认创建结果");
@@ -209,32 +204,26 @@ export function registerTools(server: McpServer): void {
     return text(`文件夹已创建，ID: ${id}`);
   });
 
-  server.registerTool("mubu_rename_doc", {
-    description: "重命名文档",
+  server.registerTool("mubu_rename", {
+    description: "重命名文档或文件夹",
     inputSchema: z.object({
-      doc_id: docId,
-      name: z.string().describe("新标题"),
-    }),
-  }, async ({ doc_id, name }) => {
-    await ensureDoc(doc_id);
-    await apiPost("/v3/api/list/rename_doc", { documentId: doc_id, name });
-    return text(`文档已重命名为：${name}`);
-  });
-
-  server.registerTool("mubu_rename_folder", {
-    description: "重命名文件夹",
-    inputSchema: z.object({
-      folder_id: z.string().describe("文件夹 ID"),
+      type: z.enum(["doc", "folder"]).describe("对象类型"),
+      id: z.string().describe("文档或文件夹 ID"),
       name: z.string().describe("新名称"),
     }),
-  }, async ({ folder_id, name }) => {
-    await ensureSourceFolder(folder_id);
-    await apiPost("/v3/api/list/rename_folder", { id: folder_id, folderId: folder_id, name });
+  }, async ({ type, id, name }) => {
+    if (type === "doc") {
+      await ensureDoc(id);
+      await apiPost("/v3/api/list/rename_doc", { documentId: id, name });
+      return text(`文档已重命名为：${name}`);
+    }
+    await ensureSourceFolder(id);
+    await apiPost("/v3/api/list/rename_folder", { id, folderId: id, name });
     return text(`文件夹已重命名为：${name}`);
   });
 
   server.registerTool("mubu_copy_doc", {
-    description: "复制文档",
+    description: "复制文档，返回副本 ID",
     annotations: ADDITIVE,
     inputSchema: z.object({
       doc_id: z.string().describe("源文档 ID"),
@@ -248,10 +237,10 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_move", {
-    description: "移动文档/文件夹到目标文件夹；文件夹不可移动到自身或子目录",
+    description: "移动文档或文件夹到目标文件夹（文件夹不能移入自身或子目录）",
     inputSchema: z.object({
       type: z.enum(["doc", "folder"]).describe("移动对象类型"),
-      id: z.string().describe("文档/文件夹 ID"),
+      id: z.string().describe("文档或文件夹 ID"),
       target_folder_id: z.string().describe("目标文件夹 ID，根目录填 0"),
     }),
   }, async ({ type, id, target_folder_id }) => {
@@ -268,13 +257,13 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_write_doc", {
-    description: "向文档末尾追加内容并回读确认：默认追加一个顶层节点，markdown 格式可追加多级大纲。结果未确认时先按提示核对节点 ID，避免重复追加",
+    description: "在文档末尾追加节点；结果未确认时先按提示核对，勿重复追加",
     annotations: ADDITIVE,
     inputSchema: z.object({
       doc_id: docId,
-      text: z.string().describe("节点文本，或 content_format 为 markdown 时的 Markdown 内容"),
-      note: z.string().optional().describe("备注（可选，仅 text 格式）"),
-      content_format: contentFormat.describe(`内容格式，默认 text${RICH_SYNTAX}`),
+      text: z.string().describe("text 格式为一个节点的文字，markdown 格式可写多级大纲"),
+      note: z.string().optional().describe("节点描述，仅 text 格式；markdown 在节点下写缩进的 > 行"),
+      content_format: contentFormat.describe(CONTENT_FORMAT),
     }),
   }, async ({ doc_id, text: body, note, content_format = "text" }) => {
     if (content_format === "markdown" && note !== undefined) {
@@ -288,13 +277,13 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_update_node", {
-    description: "修改文档里的一个已有节点并回读确认：用新内容整体替换它的文字、标题、图标和待办状态，子节点不变",
+    description: "整体替换一个节点的文字、开头标记和图片，子节点不变",
     annotations: { destructiveHint: true, idempotentHint: true },
     inputSchema: z.object({
       doc_id: docId,
-      target: z.string().describe(TARGET.replace("{action}", "修改")),
-      text: z.string().describe(`节点的完整新内容，没写的开头标记会被清除（如去掉 [ ] 就取消待办）；写了图片就替换节点原有图片，没写图片则保留原图${RICH_SYNTAX.replace("；markdown 时", "；")}`),
-      note: z.string().optional().describe("新描述，支持和 text 一样的行内格式（不含开头标记）；不传则保留原描述，传空字符串则清空"),
+      target: z.string().describe(TARGET),
+      text: z.string().describe("完整新内容，按服务器说明的格式语法；没写的开头标记会清除，写了图片则替换原图，没写则保留"),
+      note: z.string().optional().describe("新描述，支持行内格式；不传保留，空字符串清空"),
     }),
   }, async ({ doc_id, target, text: body, note }) => {
     const version = await updateNode(doc_id, target, body, note, await collaborationMemberId());
@@ -302,11 +291,11 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_delete_node", {
-    description: "删除文档里的一个节点及其全部子节点，并回读确认（会进入幕布的历史版本，但无法用本工具恢复，谨慎）",
+    description: "删除一个节点及其全部子节点（只能在幕布网页的历史版本中找回）",
     annotations: { destructiveHint: true },
     inputSchema: z.object({
       doc_id: docId,
-      target: z.string().describe(TARGET.replace("{action}", "删除")),
+      target: z.string().describe(TARGET),
     }),
   }, async ({ doc_id, target }) => {
     const { version, removed } = await deleteNode(doc_id, target, await collaborationMemberId());
@@ -314,7 +303,7 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_batch_delete", {
-    description: "删除一个或多个文档和文件夹（不可恢复，谨慎）；有任何一项已删除或找不到时整批不删并报错",
+    description: "删除文档和文件夹（不可恢复）；任一项找不到或已删除则整批不删",
     annotations: { destructiveHint: true },
     inputSchema: z.object({
       doc_ids: z.array(z.string()).optional().describe("文档 ID 列表"),

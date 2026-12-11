@@ -1,5 +1,5 @@
+import { escapeHtml } from "./rich.ts";
 const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0" };
-const escapeCell = (text: string) => text.replace(/[&<>]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]!);
 
 export class TableError extends Error {}
 
@@ -20,7 +20,7 @@ export function renderTable(rows: string[][]): string {
       const columnControl = y === 0 ? `<div class="column-select-btn" data-col="${x}" title="选择此列" contenteditable="false"></div>` : "";
       const rowControl = x === 0 ? `<div class="row-select-btn" data-row="${y}" title="选择此行" contenteditable="false"></div>` : "";
       return `<${tag} tabindex="0" contenteditable="false">${columnControl}${rowControl}`
-        + `<span class="edit-area" contenteditable="true">${escapeCell(cell.replace(/\r\n?/g, "\n")).replaceAll("\n", "<br>")}</span></${tag}>`;
+        + `<span class="edit-area" contenteditable="true">${escapeHtml(cell.replace(/\r\n?/g, "\n")).replaceAll("\n", "<br>")}</span></${tag}>`;
     });
     return `<tr>${cells.join("")}</tr>`;
   });
