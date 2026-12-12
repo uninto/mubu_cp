@@ -21,6 +21,23 @@ test("图片套在链接里时挂到节点，链接文字换成图片说明", ()
   assert.deepEqual(splitImages(code), { text: code, images: [] });
 });
 
+test("图片外层的链接无法识别时报错，不能只上传图片而丢掉链接", () => {
+  // 渲染器不支持链接标题，悄悄降级会留下 [](https://… "标题") 这样的字面文字
+  for (const attach of [true, false]) {
+    assert.throws(() => splitImages('[![图](/p.png)](https://site.com "标题")', attach), /无法识别图片外层的链接/);
+  }
+  // 链接文字里成对的方括号是普通文字，链接和附件都要保留
+  const nested = splitImages("[![图](/p.png) [注] 说明](https://site.com)");
+  assert.deepEqual(nested.images, ["/p.png"]);
+  const html = renderRichText(nested.text, () => assert.fail("没有关联"));
+  assert.match(html, /^<a .+href="https:\/\/site\.com"/);
+  assert.equal(htmlToText(html), "图 [注] 说明");
+  // 外层方括号没有接链接时，里面的链接照常识别
+  assert.deepEqual(splitImages("[前 [![图](/p.png)](https://site.com)"), { text: "[前 [图](https://site.com)", images: ["/p.png"] });
+  // 不接链接的方括号只是文字，图片照常挂到节点
+  assert.deepEqual(splitImages("[![图](/p.png)]"), { text: "[]", images: ["/p.png"] });
+});
+
 test("链接网址和关联文字内的图片示例不能触发附件读取", () => {
   for (const text of [
     "[文档](https://example.org/![图](/tmp/a.png))", "[[说明 ![图](/tmp/a.png)]]",

@@ -51,8 +51,8 @@ export function splitImages(value: string, attach = true): { text: string; image
   if (!value.includes("![")) return { text: value, images };
   const rangeAt = inlineRangeCursor(value);
   const marker = /\\[!-/:-@[-\x60{-~]|!?\[|\]/g;
-  const pending: InlineImage[] = [];
-  let labelStart: number | undefined;
+  // 尚未闭合的方括号，按嵌套层次记录各自包住的图片。
+  const labels: { start: number; images: InlineImage[]; brackets: number[] }[] = [];
   let text = "";
   let offset = 0;
 
@@ -74,25 +74,45 @@ export function splitImages(value: string, attach = true): { text: string; image
     }
   }
 
-  // 只有见到有效的外链结尾，才把说明拼成链接文字。未闭合的标签按普通图片处理。
-  function finishLabel(close?: number) {
-    const link = pending.length && close !== undefined && value[close + 1] === "("
-      ? inlineLinkDestination(value, close + 2) : undefined;
-    if (link && labelStart !== undefined) {
-      let cursor = labelStart + 1;
-      let label = "";
-      for (const image of pending) {
-        label += value.slice(cursor, image.start) + escapeLinkLabel(image.alt);
-        cursor = image.end;
-      }
-      label += value.slice(cursor, close);
-      label = label.replace(/\\.|]/g, part => part === "]" ? "\\]" : part);
-      text += `${value.slice(offset, labelStart)}[${label.trim() ? label : "图片"}](${link.href})`;
-      offset = marker.lastIndex = link.end;
+  // 未闭合或不是链接的方括号里的图片按普通图片处理。
+  function flushLabels() {
+    for (const label of labels) for (const image of label.images) emit(image, false);
+    labels.length = 0;
+  }
+
+  // 只有见到有效的外链结尾，才把说明拼成链接文字；链接里不能再有链接，外层方括号都成为普通文字。
+  function closeLabel(close: number) {
+    const label = labels.pop();
+    if (!label) return;
+    const link = label.images.length && value[close + 1] === "(" ? inlineLinkDestination(value, close + 2) : undefined;
+    if (!link) {
+      // 外链写法无法识别时不能只上传图片而丢掉链接。
+      if (label.images.length && value[close + 1] === "(") throw new Error(`无法识别图片外层的链接：${value.slice(label.start, close + 2)}…，请写成 [文字](https://…)，不支持链接标题`);
+      const parent = labels[labels.length - 1];
+      if (parent) {
+        parent.images.push(...label.images);
+        parent.brackets.push(label.start, ...label.brackets);
+      } else for (const image of label.images) emit(image, false);
+      return;
     }
-    for (const image of pending) emit(image, !!link);
-    pending.length = 0;
-    labelStart = undefined;
+    const outer = labels.splice(0);
+    for (const { images } of outer) for (const image of images) emit(image, false);
+    // 渲染器的链接文字不认嵌套方括号，内层成对的左方括号也要转义。
+    const parts = [
+      ...label.images.map(image => ({ start: image.start, end: image.end, text: escapeLinkLabel(image.alt) })),
+      ...label.brackets.map(start => ({ start, end: start + 1, text: "\\[" })),
+    ].sort((a, b) => a.start - b.start);
+    let cursor = label.start + 1;
+    let linkText = "";
+    for (const part of parts) {
+      linkText += value.slice(cursor, part.start) + part.text;
+      cursor = part.end;
+    }
+    linkText += value.slice(cursor, close);
+    linkText = linkText.replace(/\\.|]/g, part => part === "]" ? "\\]" : part);
+    text += `${value.slice(offset, label.start)}[${linkText.trim() ? linkText : "图片"}](${link.href})`;
+    offset = marker.lastIndex = link.end;
+    for (const image of label.images) emit(image, true);
   }
 
   for (let match; (match = marker.exec(value));) {
@@ -102,22 +122,21 @@ export function splitImages(value: string, attach = true): { text: string; image
       marker.lastIndex = range.end;
       if ("text" in range) continue;
       if (token !== "![") {
-        finishLabel();
+        flushLabels();
         continue;
       }
       const label = value.slice(start, range.end).match(IMAGE_LABEL);
       if (!label) continue;
       const image = { start, end: range.end, alt: label[1], href: value.slice(start + label[0].length, range.end - 1) };
-      if (labelStart === undefined) emit(image, false);
-      else pending.push(image);
+      if (labels.length) labels[labels.length - 1].images.push(image);
+      else emit(image, false);
     } else if (token === "[") {
-      finishLabel();
-      labelStart = start;
+      labels.push({ start, images: [], brackets: [] });
     } else if (token === "]") {
-      finishLabel(start);
+      closeLabel(start);
     }
   }
-  finishLabel();
+  flushLabels();
   return { text: text + value.slice(offset), images };
 }
 
