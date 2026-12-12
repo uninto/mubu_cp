@@ -34,7 +34,24 @@ const SEARCH_LIMIT = 20;
 const READ_ONLY = { readOnlyHint: true };
 const ADDITIVE = { destructiveHint: false };
 
-const entryLine = (icon: string, entry: ListEntry) => `${icon} ${entry.id} | ${entry.name || "（无标题）"} | ${formatDate(entry.updateTime)}`;
+const entryLine = (icon: string, entry: ListEntry, inEncrypted = false) =>
+  `${icon} ${entry.id} | ${entry.name || "（无标题）"}${entry.encrypted || inEncrypted ? "（已加密）" : ""} | ${formatDate(entry.updateTime)}`;
+
+// 按 folderId 逐级向上拼出“我的文档 / …”，同时看上级有没有加密文件夹；查不到时写明原因，不编造路径。
+function folderPath(folders: Map<string, ListEntry>, start: unknown): { path: string; encrypted: boolean } {
+  const names: string[] = [];
+  let encrypted = false;
+  let id = start === undefined ? undefined : String(start);
+  while (id !== "0") {
+    const folder = id === undefined ? undefined : folders.get(id);
+    if (!folder) return { path: id === undefined ? "目录未知" : `目录未知（找不到文件夹 ${id}）`, encrypted };
+    if (names.length >= folders.size) return { path: `目录未知（文件夹 ${id} 的上级循环）`, encrypted };
+    names.unshift(folder.name || "（无标题）");
+    encrypted ||= Boolean(folder.encrypted);
+    id = folder.folderId === undefined ? undefined : String(folder.folderId);
+  }
+  return { path: ["我的文档", ...names].join(" / "), encrypted };
+}
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }] });
 
 function writeMessage(status: string, { version, changedIds }: WriteResult) {
@@ -82,7 +99,7 @@ function requireName(name: string): void {
 
 export function registerTools(server: McpServer): void {
   server.registerTool("mubu_list_docs", {
-    description: "列出文件夹内的子文件夹和文档：ID | 名称 | 更新日期",
+    description: "列出文件夹内的子文件夹和文档：首行是所在目录，之后每行 ID | 名称 | 更新日期；加密的名称后标（已加密），无法读写",
     annotations: READ_ONLY,
     inputSchema: z.object({
       folder_id: z.string().optional().describe("文件夹 ID，默认根目录"),
@@ -90,8 +107,10 @@ export function registerTools(server: McpServer): void {
   }, async ({ folder_id }) => {
     const data = await listFolder(folder_id);
     checkLists("目录列表", data?.folders, data?.documents);
-    const lines = [...(data.folders ?? []).map(folder => entryLine("📁", folder)), ...(data.documents ?? []).map(doc => entryLine("📄", doc))];
-    return text(lines.join("\n") || "空");
+    // dir 是从根到当前文件夹的各级文件夹
+    const here = folderPath(new Map((data.dir ?? []).map(folder => [String(folder.id), folder])), folder_id || "0");
+    const lines = [...(data.folders ?? []).map(folder => entryLine("📁", folder, here.encrypted)), ...(data.documents ?? []).map(doc => entryLine("📄", doc, here.encrypted))];
+    return text(`目录：${here.path}\n${lines.join("\n") || "空"}`);
   });
 
   server.registerTool("mubu_get_doc", {
@@ -142,11 +161,10 @@ export function registerTools(server: McpServer): void {
       return hits.filter(entry => ids.has(String(entry.id)));
     };
     const keywords = [...new Set(query.split(" "))];
-    const [first, ...rest] = keywords;
-    let { documents, folders } = await search(first);
-    for (const keyword of rest) {
-      if (!documents.length && !folders.length) break;
-      const next = await search(keyword);
+    // 所有关键词同时查询，请求队列限制同时最多 6 个读请求
+    const [first, ...rest] = await Promise.all(keywords.map(search));
+    let { documents, folders } = first;
+    for (const next of rest) {
       documents = intersect(documents, next.documents);
       folders = intersect(folders, next.folders);
     }
@@ -166,7 +184,7 @@ export function registerTools(server: McpServer): void {
     const lines = exact.concat(titles, body).slice(0, SEARCH_LIMIT).map(({ result, icon }) => {
       const hits = result.total ?? result.hits;
       const path = result.paths?.map(part => part.name).filter(Boolean).join(" / ");
-      return [`${icon} ${result.id}`, result.name, hits && `命中${hits}`,
+      return [`${icon} ${result.id}`, result.name && result.name + (result.encrypted ? "（已加密）" : ""), hits && `命中${hits}`,
         searchExcerpt(result, keywords), path && `目录：${path}`].filter(Boolean).join(" | ");
     });
     const remaining = documents.length + folders.length - lines.length;
@@ -175,15 +193,21 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_recent", {
-    description: "最近编辑的 20 篇文档",
+    description: "最近编辑的 20 篇文档：ID | 名称 | 更新日期 | 所在目录；加密的名称后标（已加密），无法读写",
     annotations: READ_ONLY,
   }, async () => {
     // 实测该接口忽略 page / pageSize（pageSize 3 也返回全部 13 篇，page 2 与 page 1 相同），一次即返回所有文档
     const data = await apiPost<ListResult>("/v3/api/list/get_all_documents_page", { page: 1, pageSize: 200 });
     checkLists("最近文档列表", data?.documents);
+    if (data.folders !== undefined) checkLists("最近文档的文件夹列表", data.folders);
+    // 同一响应带全部文件夹，按 folderId 逐级向上拼出路径，不再额外请求
+    const folders = new Map((data.folders ?? []).map(folder => [String(folder.id), folder]));
     const docs = data.documents ?? [];
     docs.sort((a, b) => (b.updateTime || 0) - (a.updateTime || 0));
-    const lines = docs.slice(0, 20).map(doc => entryLine("📄", doc));
+    const lines = docs.slice(0, 20).map(doc => {
+      const { path, encrypted } = folderPath(folders, doc.folderId);
+      return `${entryLine("📄", doc, encrypted)} | ${path}`;
+    });
     return text(lines.join("\n") || "空");
   });
 
@@ -200,15 +224,19 @@ export function registerTools(server: McpServer): void {
     requireName(name);
     const outline: OutlineItem[] = content_format === "markdown" ? richOutline(markdownToOutline(content ?? ""))
       : content ? [{ text: content }] : [];
-    const validated = content_format === "markdown" ? await validateNewOutline(outline) : undefined;
-    const [memberId] = await Promise.all([outline.length ? collaborationMemberId() : null, ensureFolder(folder_id || "0")]);
+    // 正文校验（可能读关联文档和本地图片）与父目录检查互不依赖，并发进行；都在建文档之前
+    const [validated, memberId] = await Promise.all([
+      content_format === "markdown" ? validateNewOutline(outline) : undefined,
+      outline.length ? collaborationMemberId() : null,
+      ensureFolder(folder_id || "0"),
+    ]);
     const data = await apiPost<CreatedEntry | null>("/v3/api/list/create_doc", { folderId: folder_id || "0", name });
     const id = data?.doc?.id || data?.id;
     if (!id) throw new Error("幕布未返回新文档 ID，无法确认创建结果");
     const created = `文档已创建，ID: ${id}`;
     if (memberId) {
       try {
-        const result = await appendOutlineNodes(id, outline, memberId, validated?.images, validated?.docs);
+        const result = await appendOutlineNodes(id, outline, memberId, validated?.images, validated?.docs, true);
         if (result.changedIds) return writeMessage(created, result);
       } catch (error) {
         // 写入请求发出前失败就是没写；发出后回读不到结果才是未确认

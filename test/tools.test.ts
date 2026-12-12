@@ -25,16 +25,71 @@ test("目录和最近文档只有在接口返回有效列表时才报告为空",
   let data: unknown;
   stubApi(t, () => data);
   for (const name of ["mubu_list_docs", "mubu_recent"]) {
+    // 目录列表首行是所在目录，这里只看条目部分
+    const entries = async () => (await handlers.get(name)!({})).content[0].text.replace(/^目录：我的文档\n/, "");
     for (data of [{ other: [{}] }, { documents: [{}] }]) {
       await assert.rejects(handlers.get(name)!({}), /列表/);
     }
     data = { documents: [] };
-    assert.equal((await handlers.get(name)!({})).content[0].text, "空");
+    assert.equal(await entries(), "空");
     data = { documents: null, folders: null };
-    assert.equal((await handlers.get(name)!({})).content[0].text, "空");
+    assert.equal(await entries(), "空");
     data = { documents: [{ id: 123, name: "数字" }], folders: null };
-    assert.match((await handlers.get(name)!({})).content[0].text, /^📄 123 \| 数字/);
+    assert.match(await entries(), /^📄 123 \| 数字/);
   }
+});
+
+test("最近文档显示所在目录的完整路径，目录查不到时明确标出", async t => {
+  let data: unknown = {
+    folders: [
+      { id: "A", name: "工作", folderId: "0" }, { id: "B", name: "", folderId: "A" },
+      { id: "X", name: "环一", folderId: "Y" }, { id: "Y", name: "环二", folderId: "X" },
+    ],
+    documents: [
+      { id: "d1", name: "深层", folderId: "B", updateTime: 5 }, { id: "d2", name: "根目录", folderId: "0", updateTime: 4 },
+      { id: "d3", name: "孤儿", folderId: "Z", updateTime: 3 }, { id: "d4", name: "环", folderId: "X", updateTime: 2 },
+      { id: "d5", name: "无字段", updateTime: 1 },
+    ],
+  };
+  stubApi(t, () => data);
+  const recent = async () => (await handlers.get("mubu_recent")!({})).content[0].text.split("\n").map(line => line.split(" | ").at(-1));
+  assert.deepEqual(await recent(), [
+    "我的文档 / 工作 / （无标题）", "我的文档", "目录未知（找不到文件夹 Z）", "目录未知（文件夹 X 的上级循环）", "目录未知",
+  ]);
+  // 响应里没有文件夹列表时，根目录照常显示，其他目录不能编造
+  data = { documents: [{ id: "d1", name: "甲", folderId: "A" }, { id: "d2", name: "乙", folderId: "0" }] };
+  assert.deepEqual(await recent(), ["目录未知（找不到文件夹 A）", "我的文档"]);
+  data = { documents: [], folders: [{ name: "无 ID" }] };
+  await assert.rejects(handlers.get("mubu_recent")!({}), /文件夹列表格式无效/);
+});
+
+test("目录列表首行给出所在目录，加密条目和加密文件夹里的条目都标（已加密）", async t => {
+  const dir = [{ id: "B", name: "子", folderId: "A", encrypted: 1 }, { id: "A", name: "工作", folderId: "0", encrypted: 0 }];
+  let data: unknown = { dir, folders: [{ id: "C", name: "孙", folderId: "B" }], documents: [{ id: "D", name: "文", folderId: "B" }] };
+  stubApi(t, () => data);
+  const list = async (folder_id?: string) => (await handlers.get("mubu_list_docs")!({ folder_id })).content[0].text.split("\n");
+  const lines = await list("B");
+  assert.equal(lines[0], "目录：我的文档 / 工作 / 子");
+  assert.match(lines[1], /^📁 C \| 孙（已加密） \|/);
+  assert.match(lines[2], /^📄 D \| 文（已加密） \|/);
+  data = { dir: [{ id: "A", name: "工作", folderId: "0" }], folders: [], documents: [{ id: "D", name: "锁", encrypted: 1 }, { id: "E", name: "开", encrypted: 0 }] };
+  const plain = await list("A");
+  assert.deepEqual([plain[0], plain[1].split(" | ")[1], plain[2].split(" | ")[1]], ["目录：我的文档 / 工作", "锁（已加密）", "开"]);
+  data = { folders: [], documents: [] };
+  assert.deepEqual(await list(), ["目录：我的文档", "空"]);
+
+  data = {
+    folders: [{ id: "A", name: "保险箱", folderId: "0", encrypted: 1 }],
+    documents: [{ id: "d1", name: "箱内", folderId: "A", updateTime: 3 }, { id: "d2", name: "自锁", folderId: "0", encrypted: 1, updateTime: 2 },
+      { id: "d3", name: "普通", folderId: "0", encrypted: 0, updateTime: 1 }],
+  };
+  const recent = (await handlers.get("mubu_recent")!({})).content[0].text.split("\n").map(line => line.split(" | ")[1]);
+  assert.deepEqual(recent, ["箱内（已加密）", "自锁（已加密）", "普通"]);
+
+  data = { documents: [{ id: "S", name: "密", encrypted: 1, paths: [{ id: "0", name: "我的文档" }] }, { id: "T", name: "明", encrypted: 0 }], folders: [] };
+  const found = (await handlers.get("mubu_search")!({ query: "密" })).content[0].text;
+  assert.match(found, /^📄 S \| 密（已加密） \|.*目录：我的文档/);
+  assert.match(found, /📄 T \| 明( \||$)/m);
 });
 
 test("搜索不能把未知响应当作无结果，也不能用缺失的 ID 求交集", async t => {
@@ -98,18 +153,13 @@ test("搜索摘要保留原始关键词，在 Unicode 大小写转换后仍截�
   }
 });
 
-test("前两个词无交集时立即停止查询其余词", async (t) => {
-  const calls: unknown[] = [];
-  stubApi(t, (_path, { keywords }) => {
-    calls.push(keywords);
-    return { documents: [{ id: String(keywords), name: String(keywords) }] };
-  });
-  const result = await handlers.get("mubu_search")!({ query: "甲 乙 丙 丁 戊 己" });
+test("任一关键词无结果时整体无结果", async (t) => {
+  stubApi(t, (_path, { keywords }) => ({ documents: keywords === "乙" ? [] : [{ id: "A", name: "甲乙丙" }] }));
+  const result = await handlers.get("mubu_search")!({ query: "甲 乙 丙" });
   assert.match(result.content[0].text, /^无结果（新建或改名后/);
-  assert.deepEqual(calls, ["甲", "乙"]);
 });
 
-test("30 词搜索串行派发，交集为空时立即停止", async (t) => {
+test("30 词搜索全部并发派发，同时进行的请求不超过队列上限 6 个", async (t) => {
   const words = Array.from({ length: 30 }, (_, index) => `词${index + 1}`);
   const query = words.join(" ");
   const calls: string[] = [];
@@ -122,20 +172,20 @@ test("30 词搜索串行派发，交集为空时立即停止", async (t) => {
     calls.push(keywords);
     active++;
     peak = Math.max(peak, active);
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 1));
     active--;
     const documents = keywords === missing ? [] : [{ id: "A", name: query, snippet: keywords }];
     return Response.json({ code: 0, data: { documents } });
   });
   const search = () => handlers.get("mubu_search")!({ query });
   assert.match((await search()).content[0].text, /^无结果（新建或改名后/);
-  assert.deepEqual({ count: calls.length, peak }, { count: 4, peak: 1 });
-  assert.deepEqual(calls.splice(0), words.slice(0, 4));
+  assert.deepEqual({ count: calls.length, peak }, { count: 30, peak: 6 });
+  assert.deepEqual(calls.splice(0), words);
 
   missing = undefined;
   peak = 0;
   assert.equal((await search()).content[0].text, `📄 A | ${query} | 词1`);
-  assert.deepEqual({ count: calls.length, peak }, { count: 30, peak: 1 });
+  assert.deepEqual({ count: calls.length, peak }, { count: 30, peak: 6 });
   assert.deepEqual(calls, words);
 });
 
@@ -463,6 +513,50 @@ test("列表里名称为空或缺失的条目显示为（无标题）", async (t
   const listed = (await handlers.get("mubu_list_docs")!({})).content[0].text;
   assert.match(listed, /F \| （无标题） \|/);
   assert.match(listed, /D \| （无标题） \|/);
+});
+
+test("建文档前的正文校验与父目录检查并发进行，校验完成前不建文档", async (t) => {
+  process.env.MUBU_JWT_TOKEN = "offline-test";
+  const calls: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    const body = JSON.parse(String(init.body));
+    calls.push(path.endsWith("/edit/get") ? `edit/get:${body.docId}` : path.replace("/v3/api/", ""));
+    if (path.endsWith("/edit/get")) {
+      await gate;
+      return Response.json({ code: 0, data: { baseVersion: 0, definition: { nodes: [{ id: "x", text: "<span>目标</span>" }] } } });
+    }
+    if (path.endsWith("/list/get")) return Response.json({ code: 0, data: { folders: [], documents: [], dir: [{ id: "F", name: "f", folderId: "0" }] } });
+    return Response.json({ code: 0, data: path.endsWith("/info") ? { id: "M" } : {} });
+  });
+  const pending = handlers.get("mubu_create_doc")!({ name: "t", folder_id: "F", content_format: "markdown", content: "- 见 [[other#目标]]" });
+  for (let i = 0; i < 100 && !calls.includes("list/get"); i++) await new Promise((resolve) => setImmediate(resolve));
+  // 关联文档还没读完，父目录检查已经发出，但还不能建文档
+  assert.ok(calls.includes("edit/get:other") && calls.includes("list/get"), calls.join(","));
+  assert.ok(!calls.includes("list/create_doc"));
+  release();
+  await assert.rejects(pending, /未返回新文档 ID/);
+  assert.ok(calls.includes("list/create_doc"));
+});
+
+test("新建文档后直接按版本 0 提交初始正文，只在提交后回读一次", async (t) => {
+  const calls: string[] = [];
+  const created: unknown[] = [];
+  stubApi(t, (path, body) => {
+    calls.push(path.endsWith("/edit/get") ? `read:${body.docId}` : path.split("/").pop()!);
+    if (path.endsWith("/info")) return { id: "M" };
+    if (path.endsWith("/create_doc")) return { id: "NEW" };
+    if (path.endsWith("/edit/get")) return { baseVersion: 1, definition: { nodes: created } };
+    if (path.endsWith("/events")) {
+      assert.equal(body.version, 0);
+      created.push(...(body.events as { created: { node: unknown }[] }[])[0].created.map((entry) => entry.node));
+    }
+    return {};
+  });
+  await handlers.get("mubu_create_doc")!({ name: "t", content_format: "markdown", content: "- 甲" });
+  assert.deepEqual(calls.filter((c) => c === "read:NEW" || c === "events"), ["events", "read:NEW"]);
 });
 
 test("建文档时跨文档关联的目标文档只读一次", async (t) => {

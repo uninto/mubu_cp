@@ -133,6 +133,33 @@ test("一批附件中幕布图片不可用时，不提前上传已预检的本�
   assert.deepEqual(uploads, []);
 });
 
+test("多张本地图片并发上传，任一张失败时等全部返回再报错，不提交写入", async (t) => {
+  let inFlight = 0;
+  let peak = 0;
+  const paths: string[] = [];
+  const previousFetch = globalThis.fetch;
+  process.env.MUBU_JWT_TOKEN = "test-token";
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    paths.push(path);
+    if (!path.endsWith("/upload_img_base64")) return success({ baseVersion: 0 });
+    const nth = paths.filter((p) => p.endsWith("/upload_img_base64")).length;
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    inFlight--;
+    return success(nth === 2 ? {} : { fileId: "f" + nth });
+  };
+  t.after(() => { globalThis.fetch = previousFetch; });
+  const file = { bytes: gif, size: { ow: 1, oh: 1 } };
+  const images = ["/a.gif", "/b.gif", "/c.gif"];
+  await assert.rejects(appendOutlineNodes("D", [{ text: "图集", images }], "U", new Map(images.map((src) => [src, file]))),
+    /幕布未返回图片地址，上传未确认/);
+  assert.equal(peak, 3);
+  assert.equal(inFlight, 0);
+  assert.ok(!paths.some((p) => p.endsWith("/events")));
+});
+
 test("多个子节点重复使用同一本地图片只上传一次，回读保留所有引用", async (t) => {
   let uploads = 0;
   let nodes: MubuNode[] = [];

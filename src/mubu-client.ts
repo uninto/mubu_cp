@@ -13,8 +13,9 @@ const API_BASE = "https://api2.mubu.com";
 const REQUEST_TIMEOUT_MS = 15000;
 // 仿照网页版：读请求并发、不间隔（网页加载时同时发出约 20 个）；写请求独占，按顺序提交。
 const MAX_PARALLEL_READS = 6;
+// 上传图片只换回新文件 ID，不改文档（实测并发 3 张均成功、ID 各不相同），与读请求一样并发。
 const READ_PATHS = new Set(["/v3/api/user/info", "/v3/api/document/edit/get", "/v3/api/list/get",
-  "/v3/api/list/search", "/v3/api/list/get_all_documents_page"]);
+  "/v3/api/list/search", "/v3/api/list/get_all_documents_page", "/v3/api/document/upload_img_base64"]);
 
 // 幕布接口没有公开类型定义：以下类型只列出用到的字段（均按可缺失处理），仅做编译期约束，
 // 运行时靠调用处的缺失检查和写后回读核对兜底
@@ -24,13 +25,17 @@ export interface ListEntry {
   id: string;
   name?: string;
   updateTime?: number;
+  /** 所在文件夹 ID，根目录为 "0" */
+  folderId?: string;
+  /** 非 0 表示加密；加密文件夹里的文档同样无法读写 */
+  encrypted?: number;
 }
 
 export interface ListResult {
   folders?: ListEntry[];
   documents?: ListEntry[];
   /** 列文件夹时返回的所在路径（含该文件夹自身）；deleted 非 0 表示已删除（实测删除后为 2） */
-  dir?: { id: string; deleted?: number }[];
+  dir?: (ListEntry & { deleted?: number })[];
 }
 
 /** 搜索接口的单条结果；不同版本把结果放在 documents / list / results 里 */
@@ -359,10 +364,14 @@ async function loadImages(sources: string[], validatedImages?: Map<string, Local
     if (result.status === "rejected") throw result.reason;
     files.set(...result.value);
   }
-  for (const [src, { bytes, size }] of local) {
+  const uploads = await Promise.allSettled([...local].map(async ([src, { bytes, size }]) => {
     const data = await apiPost<{ fileId?: string } | null>("/v3/api/document/upload_img_base64", { data: bytes.toString("base64") });
     if (!data?.fileId) throw new Error(`幕布未返回图片地址，上传未确认：${src}`);
-    files.set(src, { uri: data.fileId, ...size });
+    return [src, { uri: data.fileId, ...size }] as const;
+  }));
+  for (const result of uploads) {
+    if (result.status === "rejected") throw result.reason;
+    files.set(...result.value);
   }
   return files;
 }
@@ -675,8 +684,10 @@ async function submitAndRead(
 // 在文档末尾追加顶层节点，提交后回读确认已持久化。
 export async function appendOutlineNodes(
   docId: string, outline: OutlineItem[], memberId: string, validatedImages?: Map<string, LocalImage>, knownDocs?: ExternalDocs,
+  /** 刚建好的文档实测版本为 0、没有大纲，免读一次；不符时幕布按版本拒绝提交，不会写错 */
+  fresh = false,
 ): Promise<WriteResult> {
-  const { version, nodes } = await loadOutline(docId);
+  const { version, nodes } = fresh ? { version: 0, nodes: [] } : await loadOutline(docId);
   const { prepared, mentionTexts } = prepareOutline(outline);
   const resolve = await resolveMentions(docId, nodes, prepared, mentionTexts, new Map(knownDocs));
   const pending: PendingImages = new Map();
