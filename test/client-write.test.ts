@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { docToMarkdown, IMAGE_HOST, markdownToOutline, richOutline, type MubuNode } from "../src/markdown.ts";
-import { readTable } from "../src/table.ts";
+import { readTable, renderTable } from "../src/table.ts";
 import { appendOutlineNodes, deleteNode, findNode, mentionResolver, updateNode, validateNewOutline } from "../src/mubu-client.ts";
 
 function stubFetch(t: TestContext, route: (path: string, body: string) => Response) {
@@ -398,7 +398,8 @@ test("回读日期时间被保存为全天时，修改结果不能报成功", as
   await assert.rejects(updateNode("D", "id:A", "{due:2027-01-31 00:00} 待办", undefined, "U"), /未确认节点修改/);
 });
 
-test("创建前检查子节点和描述中的本地关联，跨文档关联留到写入时处理", async () => {
+test("创建前检查子节点和描述中的关联，跨文档关联也先读目标文档核对", async (t) => {
+  stubFetch(t, (_, body) => success({ baseVersion: 1, definition: { nodes: JSON.parse(body).docId === "external" ? [{ id: "R", text: "<span>远程节点</span>" }] : [] } }));
   const nodes = [
     { text: "目标", rich: true },
     { text: "章节", rich: true, children: [{ text: "见 [[目标]]", note: "参考 [[外部]]", rich: true }] },
@@ -406,10 +407,46 @@ test("创建前检查子节点和描述中的本地关联，跨文档关联留�
   await assert.rejects(async () => validateNewOutline(nodes), /找不到关联目标「外部」/);
   nodes[1].children![0].note = "参考 [[external#远程节点]]";
   await assert.doesNotReject(async () => validateNewOutline(nodes));
+  nodes[1].children![0].note = "参考 [[external#没有的节点]]";
+  await assert.rejects(async () => validateNewOutline(nodes), /找不到关联目标「没有的节点」/);
 });
 
 test("创建前拒绝不可读或格式错误的本地附件", async () => {
   const invalidImage = fileURLToPath(new URL("../package.json", import.meta.url));
   await assert.rejects(async () => validateNewOutline([{ text: "图", images: [invalidImage] }]), /只支持 PNG、JPEG、GIF/);
   await assert.rejects(async () => validateNewOutline([{ text: "图", images: [invalidImage + "/missing.png"] }]), /读取本地图片失败/);
+});
+
+test("修改表格时照抄读出的顶层表格分隔标记仍按表格写入，改成非表格内容则拒绝", async (t) => {
+  const nodes: MubuNode[] = [{ id: "A", text: "<span>前文</span>", heading: 2 }, { id: "T", text: renderTable([["甲", "乙"], ["1", "2"]]) }];
+  let submits = 0;
+  stubFetch(t, (path, body) => {
+    if (path.endsWith("/edit/get")) return success({ baseVersion: 1, definition: { nodes } });
+    submits++;
+    Object.assign(nodes[1], JSON.parse(body).events[0].updated[0].updated);
+    return success();
+  });
+  const read = docToMarkdown("D", nodes);
+  const table = read.slice(read.indexOf("<!-- mubu:root-table -->"));
+  assert.ok(table.startsWith("<!-- mubu:root-table -->\n\n| 甲 | 乙 |"), read);
+  await updateNode("D", "id:T", table.replace("| 1 |", "| 3 |"), undefined, "U");
+  assert.deepEqual(readTable(nodes[1].text), [["甲", "乙"], ["3", "2"]]);
+  await assert.rejects(updateNode("D", "id:T", "普通文字", undefined, "U"), /表格/);
+  assert.equal(submits, 1, "改成非表格内容不应提交");
+});
+
+test("本地图片读取失败时，等已发出的幕布图片请求结束再报错", async (t) => {
+  let inFlight = 0;
+  process.env.MUBU_JWT_TOKEN = "test-token";
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url.startsWith(IMAGE_HOST)) {
+      inFlight++;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      inFlight--;
+      return new Response(gif);
+    }
+    return success({ baseVersion: 1, definition: { nodes: [{ id: "N", text: "<span>图</span>" }] } });
+  });
+  await assert.rejects(updateNode("D", "图", `图 ![a](${IMAGE_HOST}a.gif) ![b](/nonexistent/b.png)`, undefined, "U"), /读取本地图片失败/);
+  assert.equal(inFlight, 0, "报错时不能留下在途的图片请求");
 });

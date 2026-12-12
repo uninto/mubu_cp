@@ -34,8 +34,9 @@ export function searchExcerpt(result: SearchHit, terms: string[]): string {
   const snippets = [result.snippet, ...(result.nodes ?? []).map((node) => plainText(node.text))]
     .filter((text): text is string => Boolean(text)).map((text) => text.replace(/\s+/g, " ").trim());
   for (const text of snippets) {
-    const lower = text.toLowerCase();
-    const matches = terms.map((term) => lower.indexOf(term)).filter((offset) => offset >= 0);
+    // 直接在原文上不区分大小写查找：先转小写再取位置，遇到 İ 这类变长字符会错位
+    const matches = terms.map((term) => text.search(new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")))
+      .filter((offset) => offset >= 0);
     if (matches.length) {
       const start = Math.max(0, Math.min(...matches) - 32);
       const end = start + 100;

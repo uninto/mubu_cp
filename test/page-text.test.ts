@@ -56,3 +56,9 @@ test("offset 非法时报错", () => {
 test("搜索摘要跳过无法转换的表格节点，不让整次搜索失败", () => {
   assert.equal(searchExcerpt({ nodes: [{ text: '<div class="table-container"><table class="auto-table"><thead><tr><th colspan="2"><span class="edit-area">x</span></th></tr></thead><tbody></tbody></table></div>' }, { text: "<span>命中内容</span>" }] }, ["命中"]), "命中内容");
 });
+
+test("搜索摘要在小写后变长的字符后面仍截到命中词附近", () => {
+  const excerpt = searchExcerpt({ snippet: "İ".repeat(47) + " Target here" }, ["target"]);
+  assert.match(excerpt, /^…İ+ Target here$/, "保留原文大小写");
+  assert.match(searchExcerpt({ snippet: "价格 (1+1) 元" }, ["(1+1)"]), /\(1\+1\)/, "正则特殊字符按字面查找");
+});

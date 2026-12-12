@@ -135,3 +135,62 @@ test("读请求遇到 429 后，排队中尚未发出的请求被拒绝且不发
   assert.equal(calls, 6);
   assert.ok(results.slice(6).every(r => r.status === "rejected" && /本次未发送/.test(String(r.reason))));
 });
+
+test("写入返回 503 带 Retry-After 时仍回读一次确认，其余请求照常暂停", async t => {
+  t.mock.method(Date, "now", () => Date.UTC(2100, 0, 1));
+  const nodes: { id: string; text: string }[] = [];
+  const paths: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    paths.push(path);
+    if (path.endsWith("/edit/get")) return Response.json({ code: 0, data: { baseVersion: nodes.length, definition: { nodes } } });
+    nodes.push(...JSON.parse(String(init.body)).events[0].created.map((entry: { node: { id: string; text: string } }) => entry.node));
+    return new Response("busy", { status: 503, headers: { "Retry-After": "30" } });
+  });
+  assert.equal(await appendOutlineNodes("D", [{ text: "已落盘" }], "M"), 1);
+  assert.deepEqual(paths.map(path => path.split("/").pop()), ["get", "events", "get"]);
+  await assert.rejects(apiPost("/v3/api/list/get"), /暂停/);
+});
+
+test("Retry-After: 0 不暂停后续请求；鉴权失败的报错保留幕布原始信息", async t => {
+  t.mock.method(Date, "now", () => Date.UTC(2200, 0, 1));
+  let response = new Response("限流", { status: 429, headers: { "Retry-After": "0" } });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => { calls++; return response.clone(); });
+  await assert.rejects(apiPost("/first"), /限流/);
+  response = Response.json({ code: 0, data: {} });
+  await apiPost("/next");
+  assert.equal(calls, 2, "Retry-After 为 0 时下一次请求照常发出");
+  response = Response.json({ code: 2, msg: "token expired" });
+  await assert.rejects(apiPost("/auth"), /鉴权失败.*token expired/);
+});
+
+test("错误信息里只是碰巧含 auth、token 等字样时不当成鉴权失败，不暂停请求", async t => {
+  t.mock.method(Date, "now", () => Date.UTC(2300, 0, 1));
+  let calls = 0;
+  let body: object = {};
+  t.mock.method(globalThis, "fetch", async () => { calls++; return Response.json(body); });
+  for (const msg of ["12345:docauth3", "author not allowed", "tokenize failed"]) {
+    body = { code: 5, msg };
+    await assert.rejects(apiPost("/x"), (error: Error) => /API 错误 code=5/.test(error.message) && !/鉴权/.test(error.message));
+  }
+  body = { code: 0, data: {} };
+  await apiPost("/after");
+  assert.equal(calls, 4, "没有触发暂停");
+});
+
+test("幕布登录失效（code=2）无论信息怎么写都按鉴权失败处理", async t => {
+  t.mock.method(Date, "now", () => Date.UTC(2400, 0, 1));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ code: 2, data: { message: "会话失效" }, msg: "会话失效" }));
+  await assert.rejects(apiPost("/x"), /鉴权失败 \(code=2: 会话失效\)/);
+});
+
+test("下划线、驼峰写法里的 token、auth 等仍按鉴权失败处理", async t => {
+  let now = Date.UTC(2500, 0, 1);
+  t.mock.method(Date, "now", () => now);
+  for (const msg of ["token_expired", "invalid_token", "TokenExpiredError", "Auth failed", "LOGIN required"]) {
+    t.mock.method(globalThis, "fetch", async () => Response.json({ code: 9, msg }));
+    await assert.rejects(apiPost("/x"), /鉴权失败/, msg);
+    now += 3_600_000;
+  }
+});

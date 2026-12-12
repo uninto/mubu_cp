@@ -86,6 +86,15 @@ test("其他接口错误仍带上幕布的错误码和原始信息", async () =>
   }
 });
 
+test("加密文档（实测 code=2003 Password Empty!）提示文档已加密", async () => {
+  const restore = stubFetch({ code: 2003, msg: "Password Empty!" });
+  try {
+    await assert.rejects(apiPost("/v3/api/document/edit/get"), /文档已加密.*code=2003/);
+  } finally {
+    restore();
+  }
+});
+
 test("批量删除预检超时逐项标注对象 ID", async () => {
   const { restore } = stubRoutes(() => { throw new Error("请求超时"); });
   try {

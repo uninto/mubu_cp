@@ -138,3 +138,13 @@ test("待办标记后必须有空格，开头的 [x](链接) 仍是链接", () =
 test("转义的花括号不是标记", () => {
   assert.deepEqual(parseRichPrefix("\\{h1}标题"), { text: "\\{h1}标题" });
 });
+
+test("上万个未闭合的链接、关联、挖空标记解析不会平方级变慢", () => {
+  for (const unit of ["![a](", "[[a ", "[=a ", "[a "]) {
+    const begin = performance.now();
+    const source = unit.repeat(20000) + "]";
+    splitImages(source);
+    renderRichText(source, () => assert.fail("没有关联"));
+    assert.ok(performance.now() - begin < 2000, `${unit} 耗时 ${Math.round(performance.now() - begin)}ms`);
+  }
+});

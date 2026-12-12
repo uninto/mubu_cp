@@ -24,11 +24,6 @@ const write = async (t: TestContext, markdown: string) => {
   await appendOutlineNodes("D", richOutline(markdownToOutline(markdown)), "U");
   return nodes;
 };
-/** 读出再写回一次，返回第二次写入的节点 */
-const roundTrip = async (t: TestContext, nodes: MubuNode[]) => {
-  const markdown = docToMarkdown("T", nodes).replace(/^# T\n+/, "");
-  return write(t, markdown);
-};
 const plain = (html?: string) => html?.replace(/<[^>]+>/g, "").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 
 test("代码首尾的空白行不写入，写入结果与读出一致", async (t) => {

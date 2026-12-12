@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { imageSize } from "./images.ts";
 import { isTable, readTable, renderTable } from "./table.ts";
 import {
-  htmlToRich, htmlToText, IMAGE_HOST, plainText, indentNodeContent, singleTable, codeBlockText, nodeContentToMarkdown, splitImages,
+  htmlToRich, htmlToText, IMAGE_HOST, plainText, indentNodeContent, singleTable, codeBlockText, nodeContentToMarkdown, splitImages, ROOT_TABLE,
   type MubuImage, type MubuNode, type OutlineItem,
 } from "./markdown.ts";
 import { parseRichPrefix, randomId, renderRichText, taskDate, type MentionTarget, type RichPrefix } from "./rich.ts";
@@ -74,6 +74,9 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 // 原生 TimeoutError 也有数字 code，只有幕布明确拒绝的请求才能跳过回读。
+/** 写入请求已发出、但回读没能确认结果：可能已写入，不能直接重试 */
+export class UnconfirmedWrite extends Error {}
+
 class MubuRejection extends Error {
   readonly code?: number;
 
@@ -96,9 +99,11 @@ function pauseRequests(response: Response, reason: string, code?: number): MubuR
   const retry = response.headers.get("Retry-After")?.trim() ?? "";
   const now = Date.now();
   const until = /^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry);
-  pauseUntil = Number.isFinite(until) && until > now ? until : now + 60_000;
+  // 没给或给错 Retry-After 时默认暂停 60 秒；给了 0 就不暂停
+  pauseUntil = Number.isFinite(until) && until >= now ? until : now + 60_000;
   pauseReason = reason;
-  return new MubuRejection(`${reason}，已暂停请求 ${Math.ceil((pauseUntil - now) / 1000)} 秒，未自动重试`, code);
+  const seconds = Math.ceil((pauseUntil - now) / 1000);
+  return new MubuRejection(seconds ? `${reason}，已暂停请求 ${seconds} 秒，未自动重试` : `${reason}，未自动重试`, code);
 }
 
 function startWaiting() {
@@ -112,13 +117,13 @@ function startWaiting() {
 
 const isRead = (url: string) => url.startsWith(IMAGE_HOST) || url.startsWith(API_BASE) && READ_PATHS.has(url.slice(API_BASE.length));
 
-async function request<T>(url: string, init: RequestInit, consume: (response: Response) => Promise<T>): Promise<T> {
+async function request<T>(url: string, init: RequestInit, consume: (response: Response) => Promise<T>, ignorePause = false): Promise<T> {
   const write = !isRead(url);
   await new Promise<void>(start => { waiting.push({ write, start }); startWaiting(); });
   try {
     const remaining = pauseUntil - Date.now();
-    if (remaining > 0) throw new MubuRejection(`${pauseReason}，请求已暂停，剩余 ${Math.ceil(remaining / 1000)} 秒，本次未发送`);
-    pauseUntil = 0;
+    if (remaining <= 0) pauseUntil = 0;
+    else if (!ignorePause) throw new MubuRejection(`${pauseReason}，请求已暂停，剩余 ${Math.ceil(remaining / 1000)} 秒，本次未发送`);
     const response = await fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
     // 图片地址的 401、403 只说明这张图读不到，不代表登录失效，交给 consume 报本次错误。
     const denied = url.startsWith(API_BASE) && [401, 403].includes(response.status);
@@ -138,7 +143,7 @@ async function request<T>(url: string, init: RequestInit, consume: (response: Re
 }
 
 /** T 由调用处声明，默认 unknown，强制调用处写明要读的字段 */
-export async function apiPost<T = unknown>(path: string, body: object = {}, headers: Record<string, string> = {}): Promise<T> {
+export async function apiPost<T = unknown>(path: string, body: object = {}, headers: Record<string, string> = {}, ignorePause = false): Promise<T> {
   const token = process.env.MUBU_JWT_TOKEN?.trim();
   if (!token) {
     throw new Error("未设置环境变量 MUBU_JWT_TOKEN。请从浏览器 localStorage 复制 mubu.com 的 Jwt-Token，在 ~/.zshrc 中 export 后重启 MCP 客户端。");
@@ -152,7 +157,7 @@ export async function apiPost<T = unknown>(path: string, body: object = {}, head
       ...headers,
     },
     body: JSON.stringify(body),
-  }, parseResponse<T>);
+  }, parseResponse<T>, ignorePause);
 }
 
 async function parseResponse<T>(resp: Response): Promise<T> {
@@ -170,9 +175,12 @@ async function parseResponse<T>(resp: Response): Promise<T> {
   }
   if (json.code !== 0) {
     const msg = String(json.msg || json.message || "未知错误");
-    if (json.code !== 16 && /token|jwt|auth|login|登录/i.test(msg)) {
-      throw pauseRequests(resp, `${http}鉴权失败 (code=${json.code})，请检查 MUBU_JWT_TOKEN`, json.code);
+    // 实测登录失效返回 code=2（msg 为 Login Expired）；其他错误码按单词判断（驼峰先拆开，下划线算分隔），回显的 ID（如 docauth3）或 author 之类的词不算
+    if (json.code === 2 || json.code !== 16 && /(?<![A-Za-z])(?:token|jwt|auth|login|unauthori[sz]ed)(?![a-z])|登录|鉴权|未授权/i.test(msg.replace(/([a-z])([A-Z])/g, "$1 $2"))) {
+      throw pauseRequests(resp, `${http}鉴权失败 (code=${json.code}: ${msg})，请检查 MUBU_JWT_TOKEN`, json.code);
     }
+    // 实测加密文档或加密文件夹里的文档，读、改名、移动、复制都返回 2003 Password Empty!
+    if (json.code === 2003) throw new MubuRejection(`${http}文档已加密（或在加密文件夹里），无法通过 MCP 读取或修改，请先在幕布网页里取消加密 (code=2003)`, json.code);
     throw new MubuRejection(`${http}API 错误 code=${json.code}: ${msg}`, json.code);
   }
   if (!resp.ok) throw new Error(`幕布 API 请求失败（HTTP ${resp.status}）`);
@@ -193,10 +201,11 @@ export function collaborationMemberId(): Promise<string> {
   return memberIdPromise;
 }
 
-export async function readDocument(docId: string): Promise<DocumentData> {
+/** afterWrite：写入结果不明时的那次回读，即使写入刚触发了暂停也要发出，才能确认是否已写入 */
+export async function readDocument(docId: string, afterWrite = false): Promise<DocumentData> {
   if (!docId.trim()) throw new Error("文档 ID 不能为空");
   try {
-    const data = await apiPost<DocumentData>("/v3/api/document/edit/get", { docId, password: "", isFromDocDir: true });
+    const data = await apiPost<DocumentData>("/v3/api/document/edit/get", { docId, password: "", isFromDocDir: true }, {}, afterWrite);
     if (!isObject(data) || (typeof data.name !== "string" && !Number.isInteger(data.baseVersion)
       && typeof data.definition !== "string" && !isObject(data.definition))) {
       throw new Error(`幕布未返回有效的文档数据，无法确认文档 ${docId} 存在`);
@@ -270,7 +279,8 @@ export function outlineNodes(document: DocumentData): MubuNode[] {
   if (document.baseVersion === 0 && missing) return [];
   const parsed: unknown = typeof definition === "string" && !missing ? JSON.parse(definition) : definition;
   if (isObject(parsed)) {
-    if (Object.keys(parsed).length === 0) return [];
+    // 删光节点后是 {}；网页里新建、还没输入的文档只有样式字段（均为实测）
+    if (Object.keys(parsed).every((key) => key === "customStyle" || key === "colorScheme")) return [];
     if (Array.isArray(parsed.nodes) && parsed.nodes.every(isOutlineNode)) return parsed.nodes;
   }
   throw new Error("幕布返回的文档格式不认识（没有大纲 nodes），接口可能变了，请检查 MCP 是否需要更新");
@@ -324,8 +334,13 @@ async function loadImages(sources: string[], validatedImages?: Map<string, Local
     });
     return [src, { uri: src.slice(IMAGE_HOST.length), ...size }] as const;
   }));
-  for (const src of unique) {
-    if (!src.startsWith(IMAGE_HOST)) local.set(src, validatedImages?.get(src) ?? await readLocalImage(src));
+  try {
+    for (const src of unique) {
+      if (!src.startsWith(IMAGE_HOST)) local.set(src, validatedImages?.get(src) ?? await readLocalImage(src));
+    }
+  } catch (error) {
+    await remote;
+    throw error;
   }
   // 等全部已发出的请求返回再报错，工具结束后不留在途请求。
   for (const result of await remote) {
@@ -398,19 +413,18 @@ const CROSS_MENTION = /^([\w-]+)#([\s\S]+)$/;
 
 type ExternalDocs = Map<string, MubuNode[] | Error>;
 
-/** 先读出文字里跨文档关联用到的文档；读取失败先记下，解析到它时再报错 */
-async function resolveMentions(docId: string, existing: MubuNode[], prepared: PreparedNode[], texts: (string | undefined)[]) {
+/** 先读出文字里跨文档关联用到的文档（docs 里已有的不再读）；读取失败先记下，解析到它时再报错 */
+async function resolveMentions(docId: string, existing: MubuNode[], prepared: PreparedNode[], texts: (string | undefined)[], docs: ExternalDocs = new Map()) {
   const local = lazyLabelIndex(existing, prepared);
   const ids = new Set<string>();
   for (const text of texts) {
     if (!text?.includes("[[")) continue;
     renderRichText(text, label => {
       const id = label.trim().match(CROSS_MENTION)?.[1];
-      if (id && id !== docId && !local().has(label.trim())) ids.add(id);
+      if (id && id !== docId && !docs.has(id) && !local().has(label.trim())) ids.add(id);
       return { docId, nodeId: "", label };
     });
   }
-  const docs: ExternalDocs = new Map();
   await Promise.all([...ids].map(async (id) => {
     try {
       docs.set(id, outlineNodes(await readDocument(id)));
@@ -511,10 +525,23 @@ export function mentionResolver(docId: string, existing: MubuNode[], prepared: P
   return buildMentionResolver(docId, lazyLabelIndex(existing, prepared), external);
 }
 
-/** 创建文档前检查初始正文，跨文档关联留到写入时查询。 */
-export async function validateNewOutline(outline: OutlineItem[]): Promise<Map<string, LocalImage>> {
+/** 正文和描述里可能含关联的文字 */
+function mentionTexts(prepared: PreparedNode[], texts: string[] = []): string[] {
+  for (const { item, prefix, children } of prepared) {
+    if (item.rich) {
+      if (!item.table && !item.code && prefix.text.includes("[[")) texts.push(prefix.text);
+      if (item.note?.includes("[[")) texts.push(item.note);
+    }
+    mentionTexts(children, texts);
+  }
+  return texts;
+}
+
+/** 创建文档前检查初始正文，跨文档关联也先读目标文档核对，免得建了空文档才报错。 */
+export async function validateNewOutline(outline: OutlineItem[]): Promise<{ images: Map<string, LocalImage>; docs: ExternalDocs }> {
   const prepared = outline.map(prepareNode);
-  const resolve = buildMentionResolver("", lazyLabelIndex([], prepared));
+  const docs: ExternalDocs = new Map();
+  const resolve = await resolveMentions("", [], prepared, mentionTexts(prepared), docs);
   const localSources = new Set<string>();
   const validateNode = ({ id, item, prefix, children }: PreparedNode) => {
     if (item.rich) {
@@ -528,7 +555,8 @@ export async function validateNewOutline(outline: OutlineItem[]): Promise<Map<st
     children.forEach(validateNode);
   };
   prepared.forEach(validateNode);
-  return new Map(await Promise.all([...localSources].map(async (src) => [src, await readLocalImage(src)] as const)));
+  const images = new Map(await Promise.all([...localSources].map(async (src) => [src, await readLocalImage(src)] as const)));
+  return { images, docs };
 }
 
 const sameTaskDate = (expected: MubuNode, saved: MubuNode) => (saved.deadline ?? 0) === (expected.deadline ?? 0)
@@ -567,20 +595,11 @@ const savedVersion = (document: DocumentData) => (Number.isInteger(document.base
 
 // 在文档末尾追加顶层节点，提交后回读确认已持久化，返回最新版本号
 export async function appendOutlineNodes(
-  docId: string, outline: OutlineItem[], memberId: string, validatedImages?: Map<string, LocalImage>,
+  docId: string, outline: OutlineItem[], memberId: string, validatedImages?: Map<string, LocalImage>, knownDocs?: ExternalDocs,
 ): Promise<number | undefined> {
   const { version, nodes } = await loadOutline(docId);
   const prepared = outline.map(prepareNode);
-  const texts: string[] = [];
-  const collect = (items: PreparedNode[]) => items.forEach(({ item, prefix, children }) => {
-    if (item.rich) {
-      if (!item.table && !item.code && prefix.text.includes("[[")) texts.push(prefix.text);
-      if (item.note?.includes("[[")) texts.push(item.note);
-    }
-    collect(children);
-  });
-  collect(prepared);
-  const resolve = await resolveMentions(docId, nodes, prepared, texts);
+  const resolve = await resolveMentions(docId, nodes, prepared, mentionTexts(prepared), new Map(knownDocs));
   const pending: PendingImages = new Map();
   const created = prepared.map((item, offset) => {
     const index = nodes.length + offset;
@@ -601,7 +620,7 @@ export async function appendOutlineNodes(
     status = `结果未知（${errorMessage(error)}）`;
   }
   try {
-    const saved = await readDocument(docId);
+    const saved = await readDocument(docId, true);
     const savedNodes = outlineNodes(saved);
     if (savedNodes.length !== nodes.length + created.length || nodes.some((node, i) => savedNodes[i].id !== node.id)
       || created.some(({ node, index }) => !matchesOutlineNode(node, savedNodes[index]))) {
@@ -610,7 +629,7 @@ export async function appendOutlineNodes(
     return savedVersion(saved);
   } catch (error) {
     const reason = errorMessage(error);
-    throw new Error(`文档 ${docId} 的新增请求${status}，回读未确认：${reason}。请先检查节点 ID ${created.map(({ node }) => node.id).join("、")} 再重试`, { cause: error });
+    throw new UnconfirmedWrite(`文档 ${docId} 的新增请求${status}，回读未确认：${reason}。请先检查节点 ID ${created.map(({ node }) => node.id).join("、")} 再重试`, { cause: error });
   }
 }
 
@@ -716,7 +735,7 @@ async function submitAndRead(docId: string, id: string, version: number, memberI
     throw new Error(`文档 ${docId} 变更结果未知：${reason}。请先核对节点 ${id} 再重试`, { cause: error });
   }
   try {
-    const saved = await readDocument(docId);
+    const saved = await readDocument(docId, true);
     return { nodes: outlineNodes(saved), version: savedVersion(saved) };
   } catch (error) {
     const reason = errorMessage(error);
@@ -734,9 +753,12 @@ export async function updateNode(docId: string, target: string, text: string, no
   const id = requireId(node);
   // 即使用 ID 定位，也不能用读取时的警告覆盖未能解析的原表。
   readTable(node.text);
-  const input = text.trim();
+  // get_doc 在顶层表格前加的分隔标记，照抄回来时去掉
+  const trimmed = text.trim();
+  const input = trimmed.startsWith(ROOT_TABLE) ? trimmed.slice(ROOT_TABLE.length).trim() : trimmed;
   const parsed = singleTable(input);
   const table = parsed?.table;
+  if (!table && isTable(node.text)) throw new Error("目标是表格节点，新内容须是一张 Markdown 表格；如需改成其他内容，请在幕布网页里操作");
   // 代码块正文原样写入：不解析开头标记、格式、关联和图片
   const code = parsed ? undefined : codeBlockText(input);
   const { text: body, images: sources = [] } = parsed ?? (code === undefined ? splitImages(input) : { text: code });

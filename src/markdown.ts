@@ -1,5 +1,5 @@
 // 幕布大纲与 Markdown 的双向转换
-import { inlineCodeSpans, inlineLinkDestination, parseRichPrefix, tagBoundary, unescapeMarkdown } from "./rich.ts";
+import { inlineCodeSpans, inlineLinkDestination, LINK_AFTER_BANG, parseRichPrefix, tagBoundary, unescapeMarkdown } from "./rich.ts";
 import { isTable, readTable, TableError } from "./table.ts";
 
 /** 待写入幕布的大纲节点（纯文本，写入时再转成幕布的 HTML） */
@@ -221,6 +221,8 @@ const escapeRich = (value: string) => value.replace(/[\\`*~=[{<#]/g, "\\$&");
 type Piece = { marks: [string, string][]; body: string; code?: true; tag?: boolean } | string;
 
 function markdownUrl(href: string): string {
+  // 链接写法里网址不能含空白，编码后打开的是同一地址
+  href = href.replace(/\s/g, encodeURIComponent);
   const destination = inlineLinkDestination(href + ")", 0);
   return href.includes("\\") || destination?.end !== href.length + 1 ? href.replace(/[\\()]/g, "\\$&") : href;
 }
@@ -294,6 +296,7 @@ function joinPieces(pieces: Piece[]): string {
   let previousTag = false;
   const open: [string, string][] = [];
   const closeTo = (depth: number) => { while (open.length > depth) out += open.pop()![1]; };
+  const add = (next: string) => { out += (next.startsWith("[") && out.endsWith("!") ? LINK_AFTER_BANG : "") + next; };
   for (const part of merged) {
     const piece: Exclude<Piece, string> = typeof part === "string" ? { marks: [], body: part } : part;
     // 粗体、斜体都用星号：两段里还有另一种星号格式时不合并，免得收尾连成 *** 写回时分不清
@@ -305,8 +308,8 @@ function joinPieces(pieces: Piece[]): string {
       out += tagBoundary(out.at(-1)!, piece.code ? "`" : unescapeMarkdown(piece.body)[0], previousTag, piece.tag === true);
     }
     closeTo(shared);
-    for (const marks of piece.marks.slice(shared)) { out += marks[0]; open.push(marks); }
-    out += piece.code ? inlineCodeMarkdown(piece.body) : piece.body;
+    for (const marks of piece.marks.slice(shared)) { add(marks[0]); open.push(marks); }
+    add(piece.code ? inlineCodeMarkdown(piece.body) : piece.body);
     previousTag = piece.tag === true;
   }
   closeTo(0);
@@ -324,7 +327,8 @@ interface MarkdownOptions {
 export function nodeContentToMarkdown(node: MubuNode, docId?: string, text = htmlToRich(node.text, docId).trim()): string {
   // 开头标记与写入语法一致：{h1}-{h3} 标题、{emoji:X} 图标、taskStatus 1 = [ ] 待办, 2 = [x] 已完成、{due:} {remind:} 日期提醒
   const task = ({ 1: "[ ] ", 2: "[x] " } as Record<number, string>)[node.taskStatus ?? 0] ?? "";
-  const heading = node.heading ? `{h${node.heading}} ` : "";
+  // 写入语法只有 {h1}-{h3}；旧数据里的其他级别不输出，写回才不会变成字面文字
+  const heading = node.heading && node.heading <= 3 ? `{h${node.heading}} ` : "";
   const emoji = node.emoji ? `{emoji:${node.emoji}} ` : "";
   // 幕布只在待办上显示日期；按本机时区输出，写回时同样按本机时区解释
   const deadline = task && node.deadline ? new Date(node.deadline * 1000) : undefined;
@@ -372,9 +376,9 @@ function nodeToMarkdown(node: MubuNode, depth: number, options: MarkdownOptions)
     content = `⚠ ${error.message}，请在幕布网页查看原表，勿将此提示写回`;
   }
   const body = indentNodeContent(content, depth, table);
-  // 带 ID 时空节点也输出，才能按 ID 修改或删除它
+  // 带 ID 时空节点也输出，才能按 ID 修改或删除它；有子节点时也输出，子节点才不会挂到上一个节点下
   const id = options.includeIds && node.id ? `${body ? " " : ""}<!-- id:${node.id} -->` : "";
-  let md = body || id || note ? `${indent}${table ? "" : depth === 0 ? "## " : "- "}${body}${id}\n` : "";
+  let md = body || id || note || node.children?.length ? `${indent}${table ? "" : depth === 0 ? "## " : "- "}${body}${id}\n` : "";
   if (table) md = "\n" + md + "\n";
   if (note) md += note.split("\n").map((line) => `${indent}  > ${line}\n`).join("");
   for (const child of node.children ?? []) md += nodeToMarkdown(child, depth + 1, options).md;
@@ -382,7 +386,7 @@ function nodeToMarkdown(node: MubuNode, depth: number, options: MarkdownOptions)
 }
 
 // Markdown 没有结束标题层级的语法。仅当顶层表格紧随另一主题时标明层级。
-const ROOT_TABLE = "<!-- mubu:root-table -->";
+export const ROOT_TABLE = "<!-- mubu:root-table -->";
 
 export function docToMarkdown(name: string | undefined, nodes: MubuNode[], options: MarkdownOptions = {}): string {
   let afterHeading = false;

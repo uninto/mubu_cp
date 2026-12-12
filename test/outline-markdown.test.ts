@@ -69,7 +69,7 @@ test("docToMarkdown：待办状态渲染为复选框，备注渲染为引用", (
 
 test("docToMarkdown：多行文本续行缩进到节点下", () => {
   assert.equal(docToMarkdown("T", [{ text: "", children: [{ text: "第一行<br>第二行" }] }]),
-    "# T\n\n  - 第一行\n    第二行\n");
+    "# T\n\n## \n  - 第一行\n    第二行\n");
 });
 
 test("顶层多行节点写回时保留正文、描述与子节点", () => {
@@ -161,9 +161,10 @@ test("待办日期按本机公历读出四位年份", () => {
     /\{due:0000-02-29\}/);
 });
 
-test("docToMarkdown：空文本节点不输出自身，但保留子节点", () => {
+test("docToMarkdown：空文本节点有子节点时输出空条目，子节点仍挂在它下面", () => {
   assert.equal(docToMarkdown("T", [{ text: "<span> </span>", children: [{ text: "子" }] }]),
-    "# T\n\n  - 子\n");
+    "# T\n\n## \n  - 子\n");
+  assert.equal(docToMarkdown("T", [{ text: "<span> </span>" }]), "# T\n\n", "没有子节点的空节点仍不输出");
 });
 
 test("正文像分隔线的子节点读出再写回仍是独立子节点", () => {
@@ -179,4 +180,42 @@ test("正文像分隔线的子节点读出再写回仍是独立子节点", () =>
 test("备注是无法转换的表格时只显示警告，不影响整篇读取", () => {
   const markdown = docToMarkdown("T", [{ text: "<span>正文</span>", note: '<div class="table-container"><table class="auto-table"><thead><tr><th colspan="2"><span class="edit-area">x</span></th></tr></thead><tbody></tbody></table></div>' }]);
   assert.match(markdown, /## 正文\n  > ⚠ 幕布表格结构无效/);
+});
+
+test("文字以感叹号结尾、紧跟链接时，读出再写回仍是感叹号加链接，不会变成图片", () => {
+  const noMention = () => assert.fail("没有关联");
+  for (const href of ["https://x.com/", "https://document-image.imubu.com/a.png"]) {
+    const md = docToMarkdown("T", [{ text: `<span>Look!</span><a href="${href}">here</a>` }]).replace(/^# T\n+/, "");
+    const [item] = richOutline(markdownToOutline(md));
+    assert.equal(item.images, undefined, md);
+    const html = renderRichText(item.text, noMention);
+    assert.equal(htmlToText(html), "Look!here");
+    assert.ok(html.includes(`href="${href}"`), html);
+  }
+});
+
+test("空文字节点下的子节点读出再写回，仍挂在空节点下", () => {
+  const md = docToMarkdown("T", [
+    { id: "A", text: "<span>A</span>", children: [{ id: "a1", text: "<span>a1</span>" }] },
+    { id: "B", text: "", children: [{ id: "o", text: "<span>orphan</span>" }] },
+    { id: "C", text: "<span>C</span>", children: [{ id: "b1", text: "<span>b1</span>" }, { id: "E", text: " ", children: [{ id: "d", text: "<span>deep</span>" }] }] },
+  ]).replace(/^# T\n+/, "");
+  const shape = (nodes: { text: string; children: unknown[] }[]): unknown =>
+    nodes.map(node => [node.text, shape(node.children as never)]);
+  assert.deepEqual(shape(markdownToOutline(md)), [
+    ["A", [["a1", []]]], ["", [["orphan", []]]], ["C", [["b1", []], ["", [["deep", []]]]]],
+  ]);
+});
+
+test("网址里有空白的链接读出再写回仍是链接，空白编码为 %20", () => {
+  const md = docToMarkdown("T", [{ text: '<a href="https://a.com/a b">x</a>' }]).replace(/^# T\n+/, "");
+  const [item] = richOutline(markdownToOutline(md));
+  const html = renderRichText(item.text, () => assert.fail("没有关联"));
+  assert.ok(html.includes('href="https://a.com/a%20b"'), html);
+  assert.equal(htmlToText(html), "x");
+});
+
+test("旧数据里写入语法不支持的标题级别（如 heading 4）读出时不输出标记，免得写回成字面文字", () => {
+  const md = docToMarkdown("T", [{ text: "<span>旧四级</span>", heading: 4 }, { text: "<span>三级</span>", heading: 3 }]);
+  assert.equal(md, "# T\n\n## 旧四级\n## {h3} 三级\n");
 });

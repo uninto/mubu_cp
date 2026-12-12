@@ -22,6 +22,7 @@ import {
   type ListResult,
   type SearchEntry,
   type SearchResult,
+  UnconfirmedWrite,
 } from "./mubu-client.ts";
 
 const DOC_PAGE_CHARS = 15000;
@@ -31,7 +32,7 @@ const SEARCH_LIMIT = 20;
 const READ_ONLY = { readOnlyHint: true };
 const ADDITIVE = { destructiveHint: false };
 
-const entryLine = (icon: string, entry: ListEntry) => `${icon} ${entry.id} | ${entry.name} | ${formatDate(entry.updateTime)}`;
+const entryLine = (icon: string, entry: ListEntry) => `${icon} ${entry.id} | ${entry.name || "（无标题）"} | ${formatDate(entry.updateTime)}`;
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }] });
 
 const docId = z.string().describe("文档 ID");
@@ -62,6 +63,11 @@ function checkLists(name: string, ...groups: unknown[]) {
     || group.some(entry => !validId(entry?.id))))) {
     throw new Error(`幕布${name}格式无效，无法确认条目`);
   }
+}
+
+// 空白名称会建出无名对象或清掉原名，幕布不一定拒绝，这里先拦下
+function requireName(name: string): void {
+  if (!name.trim()) throw new Error("名称不能为空");
 }
 
 export function registerTools(server: McpServer): void {
@@ -146,7 +152,7 @@ export function registerTools(server: McpServer): void {
         searchExcerpt(result, terms), path && `目录：${path}`].filter(Boolean).join(" | ");
     });
     if (ranked.length > SEARCH_LIMIT) lines.push(`…另有 ${ranked.length - SEARCH_LIMIT} 条未显示，请换更具体的关键词`);
-    return text(lines.join("\n") || "无结果");
+    return text(lines.join("\n") || "无结果（新建或改名后几秒内可能搜不到，可稍后重试或用 mubu_list_docs 查看）");
   });
 
   server.registerTool("mubu_recent", {
@@ -172,18 +178,21 @@ export function registerTools(server: McpServer): void {
       content_format: contentFormat.describe(CONTENT_FORMAT),
     }),
   }, async ({ folder_id, name, content, content_format = "text" }) => {
+    requireName(name);
     const outline: OutlineItem[] = content_format === "markdown" ? richOutline(markdownToOutline(content ?? ""))
       : content ? [{ text: content }] : [];
-    const localImages = content_format === "markdown" ? await validateNewOutline(outline) : undefined;
+    const validated = content_format === "markdown" ? await validateNewOutline(outline) : undefined;
     const [memberId] = await Promise.all([outline.length ? collaborationMemberId() : null, ensureFolder(folder_id || "0")]);
     const data = await apiPost<CreatedEntry | null>("/v3/api/list/create_doc", { folderId: folder_id || "0", name });
     const id = data?.doc?.id || data?.id;
     if (!id) throw new Error("幕布未返回新文档 ID，无法确认创建结果");
     if (memberId) {
       try {
-        await appendOutlineNodes(id, outline, memberId, localImages);
+        await appendOutlineNodes(id, outline, memberId, validated?.images, validated?.docs);
       } catch (error) {
-        throw new Error(`文档已创建，ID: ${id}；初始正文写入未确认：${(error as Error).message}`);
+        // 写入请求发出前失败就是没写；发出后回读不到结果才是未确认
+        const state = error instanceof UnconfirmedWrite ? "写入未确认" : "未写入";
+        throw new Error(`文档已创建，ID: ${id}；初始正文${state}：${(error as Error).message}`);
       }
     }
     return text(`文档已创建，ID: ${id}`);
@@ -197,6 +206,7 @@ export function registerTools(server: McpServer): void {
       name: z.string().describe("文件夹名"),
     }),
   }, async ({ folder_id, name }) => {
+    requireName(name);
     await ensureFolder(folder_id || "0");
     const data = await apiPost<CreatedEntry | null>("/v3/api/list/create_folder", { folderId: folder_id || "0", name });
     const id = data?.folder?.id || data?.id;
@@ -212,6 +222,7 @@ export function registerTools(server: McpServer): void {
       name: z.string().describe("新名称"),
     }),
   }, async ({ type, id, name }) => {
+    requireName(name);
     if (type === "doc") {
       await ensureDoc(id);
       await apiPost("/v3/api/list/rename_doc", { documentId: id, name });
@@ -277,7 +288,7 @@ export function registerTools(server: McpServer): void {
   });
 
   server.registerTool("mubu_update_node", {
-    description: "整体替换一个节点的文字、开头标记和图片，子节点不变",
+    description: "整体替换一个节点的文字、开头标记和图片，子节点不变；表格节点只能用整张表格替换",
     annotations: { destructiveHint: true, idempotentHint: true },
     inputSchema: z.object({
       doc_id: docId,

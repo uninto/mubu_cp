@@ -215,6 +215,9 @@ test("接口返回的文档没有大纲时明确报错，不当成空文档", ()
   assert.deepEqual(outlineNodes({ baseVersion: 0 }), []);
   // 实测：删光所有节点后幕布返回 definition "{}"（版本不为 0），是空文档
   assert.deepEqual(outlineNodes({ baseVersion: 2, definition: "{}" }), []);
+  // 实测：网页里新建、还没输入内容的文档只有样式字段
+  assert.deepEqual(outlineNodes({ baseVersion: 1, definition: '{"customStyle":"{}"}' }), []);
+  assert.deepEqual(outlineNodes({ baseVersion: 1, definition: '{"colorScheme":"color_white_1","customStyle":"{}"}' }), []);
   for (const document of [{ baseVersion: 3 }, { baseVersion: 3, definition: '{"other":1}' }, { baseVersion: 3, definition: { nodes: {} } }]) {
     assert.throws(() => outlineNodes(document as DocumentData), /幕布返回的文档格式不认识/);
   }

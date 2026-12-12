@@ -44,7 +44,7 @@ test("搜索不能把未知响应当作无结果，也不能用缺失的 ID 求�
     await assert.rejects(handlers.get("mubu_search")!({ query: "甲 乙" }), /搜索结果/);
   }
   for (data of [{ documents: [] }, { folders: [] }, { list: [] }, { results: [] }, { documents: [], folders: null }]) {
-    assert.equal((await handlers.get("mubu_search")!({ query: "甲" })).content[0].text, "无结果");
+    assert.match((await handlers.get("mubu_search")!({ query: "甲" })).content[0].text, /^无结果（新建或改名后几秒内可能搜不到/);
   }
 });
 
@@ -67,7 +67,7 @@ test("前两个词无交集时立即停止查询其余词", async (t) => {
     return { documents: [{ id: String(keywords), name: String(keywords) }] };
   });
   const result = await handlers.get("mubu_search")!({ query: "甲 乙 丙 丁 戊 己" });
-  assert.equal(result.content[0].text, "无结果");
+  assert.match(result.content[0].text, /^无结果（新建或改名后/);
   assert.deepEqual(calls, ["甲", "乙"]);
 });
 
@@ -90,7 +90,7 @@ test("30 词搜索串行派发，交集为空时立即停止", async (t) => {
     return Response.json({ code: 0, data: { documents } });
   });
   const search = () => handlers.get("mubu_search")!({ query });
-  assert.equal((await search()).content[0].text, "无结果");
+  assert.match((await search()).content[0].text, /^无结果（新建或改名后/);
   assert.deepEqual({ count: calls.length, peak }, { count: 4, peak: 1 });
   assert.deepEqual(calls.splice(0), words.slice(0, 4));
 
@@ -225,7 +225,7 @@ test("初始 Markdown 中的非法日期、链接、本地关联和损坏图片�
   }
 });
 
-test("新建、整表修改和读取使用原生表格，纯文本追加不转换", async t => {
+test("新建、整表修改和读取使用原生表格，非表格内容不能覆盖表格，纯文本追加不转换", async t => {
   const nodes: MubuNode[] = [];
   stubApi(t, (path, body) => {
     if (path.endsWith("/info")) return { id: "M" };
@@ -254,8 +254,9 @@ test("新建、整表修改和读取使用原生表格，纯文本追加不转�
   assert.equal(nodes[0].taskStatus, 1);
   assert.equal(nodes[0].heading, 2);
   const paragraph = "第一段\n\n| 甲 |\n| --- |\n| 乙 | 丙 |";
-  await handlers.get("mubu_update_node")!({ doc_id: "D", target, text: paragraph });
-  assert.equal(nodes[0].text, "<span>" + paragraph + "</span>");
+  const before = nodes[0].text;
+  await assert.rejects(handlers.get("mubu_update_node")!({ doc_id: "D", target, text: paragraph }), /目标是表格节点/);
+  assert.equal(nodes[0].text, before, "表格不能被非表格内容静默覆盖");
   await handlers.get("mubu_write_doc")!({ doc_id: "D", text: content });
   assert.equal(nodes[1].text, "<span>" + content + "</span>");
 });
@@ -309,4 +310,106 @@ test("mubu_rename 按类型调用文档或文件夹的重命名接口", async t 
     ["/v3/api/list/rename_doc", { documentId: "D", name: "新文档" }],
     ["/v3/api/list/rename_folder", { id: "F", folderId: "F", name: "新目录" }],
   ]);
+});
+
+test("初始正文的跨文档关联在创建前校验，目标不存在时不留下空文档", async (t) => {
+  const calls: string[] = [];
+  stubApi(t, (path, body) => {
+    calls.push(path);
+    if (path.endsWith("/info")) return { id: "M" };
+    if (path.endsWith("/create_doc")) return { id: "NEW" };
+    return { baseVersion: 0, definition: { nodes: body.docId === "other" ? [{ id: "x", text: "<span>有的节点</span>" }] : [] } };
+  });
+  await assert.rejects(handlers.get("mubu_create_doc")!({ name: "t", content_format: "markdown", content: "- 见 [[other#没有的节点]]" }), /找不到关联目标/);
+  assert.ok(!calls.some((path) => path.endsWith("/create_doc")), "关联目标不存在不能留下空文档");
+});
+
+test("文档已建好但正文提交前失败时，提示正文未写入而不是未确认", async (t) => {
+  const calls: string[] = [];
+  process.env.MUBU_JWT_TOKEN = "offline-test";
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    const path = new URL(url).pathname;
+    calls.push(path);
+    if (!url.includes("api2.mubu.com")) return new Response("gone", { status: 404 });
+    const data = path.endsWith("/info") ? { id: "M" } : path.endsWith("/create_doc") ? { id: "NEW" } : { baseVersion: 0, definition: { nodes: [] } };
+    return Response.json({ code: 0, data });
+  });
+  await assert.rejects(handlers.get("mubu_create_doc")!({ name: "t", content_format: "markdown", content: "- ![图](https://document-image.imubu.com/x.png)" }),
+    (error: Error) => /文档已创建，ID: NEW；初始正文未写入/.test(error.message));
+  assert.ok(!calls.some((path) => path.endsWith("/events")));
+});
+
+test("新建文件夹先确认父文件夹存在，并从两种返回格式取新 ID", async (t) => {
+  const calls: string[] = [];
+  let created: unknown = { folder: { id: "F1" } };
+  stubApi(t, (path, body) => {
+    calls.push(path);
+    if (path.endsWith("/create_folder")) return created;
+    return { folders: [], documents: [], dir: body.folderId === "missing" ? [] : [{ id: body.folderId, deleted: 0, name: "f" }] };
+  });
+  const create = (args: Record<string, unknown>) => handlers.get("mubu_create_folder")!(args);
+  assert.equal((await create({ folder_id: "P", name: "新" })).content[0].text, "文件夹已创建，ID: F1");
+  created = { id: "F2" };
+  assert.equal((await create({ name: "新" })).content[0].text, "文件夹已创建，ID: F2");
+  created = null;
+  await assert.rejects(create({ name: "新" }), /未返回新文件夹 ID/);
+  const before = calls.filter((path) => path.endsWith("/create_folder")).length;
+  await assert.rejects(create({ folder_id: "missing", name: "新" }), /找不到文件夹 missing/);
+  await assert.rejects(create({ name: "  " }), /名称不能为空/);
+  assert.equal(calls.filter((path) => path.endsWith("/create_folder")).length, before, "父文件夹不存在或名称为空时不能新建");
+});
+
+test("复制文档先确认源文档存在；没拿到新 ID 时不报错，免得重试多出副本", async (t) => {
+  const calls: string[] = [];
+  let copied: unknown = { doc: { id: "C1" } };
+  stubApi(t, (path, body) => {
+    calls.push(path);
+    if (path.endsWith("/copy_doc")) return copied;
+    return body.docId === "missing" ? null : { name: "源" };
+  });
+  const copy = (doc_id: string) => handlers.get("mubu_copy_doc")!({ doc_id });
+  assert.equal((await copy("D")).content[0].text, "文档已复制，新文档 ID: C1");
+  for (const [data, id] of [[{ docId: "C2" }, "C2"], [{ id: "C3" }, "C3"]] as const) {
+    copied = data;
+    assert.equal((await copy("D")).content[0].text, `文档已复制，新文档 ID: ${id}`);
+  }
+  copied = null;
+  assert.match((await copy("D")).content[0].text, /未返回新文档 ID，请用 mubu_recent 查看/);
+  const before = calls.filter((path) => path.endsWith("/copy_doc")).length;
+  await assert.rejects(copy("missing"));
+  assert.equal(calls.filter((path) => path.endsWith("/copy_doc")).length, before, "源文档不存在时不能复制");
+});
+
+test("新建文档和重命名拒绝空白名称，不发出请求", async (t) => {
+  const calls: string[] = [];
+  stubApi(t, (path) => { calls.push(path); return { name: "d", folders: [], documents: [], dir: [{ id: "F", deleted: 0, name: "f" }] }; });
+  await assert.rejects(handlers.get("mubu_create_doc")!({ name: "" }), /名称不能为空/);
+  await assert.rejects(handlers.get("mubu_rename")!({ type: "doc", id: "D", name: " \t" }), /名称不能为空/);
+  await assert.rejects(handlers.get("mubu_rename")!({ type: "folder", id: "F", name: "" }), /名称不能为空/);
+  assert.deepEqual(calls, []);
+});
+
+test("列表里名称为空或缺失的条目显示为（无标题）", async (t) => {
+  stubApi(t, () => ({ folders: [{ id: "F", name: "" }], documents: [{ id: "D" }] }));
+  const listed = (await handlers.get("mubu_list_docs")!({})).content[0].text;
+  assert.match(listed, /F \| （无标题） \|/);
+  assert.match(listed, /D \| （无标题） \|/);
+});
+
+test("建文档时跨文档关联的目标文档只读一次", async (t) => {
+  const reads: string[] = [];
+  stubApi(t, (path, body) => {
+    if (path.endsWith("/info")) return { id: "M" };
+    if (path.endsWith("/create_doc")) return { id: "NEW" };
+    if (path.endsWith("/edit/get")) {
+      reads.push(String(body.docId));
+      return body.docId === "other" ? { baseVersion: 0, definition: { nodes: [{ id: "x", text: "<span>目标</span>" }] } }
+        : { baseVersion: reads.filter((id) => id === "NEW").length - 1, definition: { nodes: created } };
+    }
+    created.push(...(body.events as { created: { node: unknown }[] }[])[0].created.map((entry) => entry.node));
+    return {};
+  });
+  const created: unknown[] = [];
+  await handlers.get("mubu_create_doc")!({ name: "t", content_format: "markdown", content: "- 见 [[other#目标]]" });
+  assert.equal(reads.filter((id) => id === "other").length, 1);
 });

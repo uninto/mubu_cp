@@ -113,8 +113,31 @@ function nextBoundary(pattern: RegExp, source: string, start: number): number {
   return match?.index ?? source.length;
 }
 
+// 一次算出整段文字里每个左括号对应的右括号和下一个空白的位置，免得每个链接都从头扫到串尾
+let parenCache: { source: string; close: Int32Array; space: Int32Array } | undefined;
+function parenIndex(source: string) {
+  if (parenCache?.source === source) return parenCache;
+  // -2：不是左括号（或被转义）；-1：没有配对的右括号
+  const close = new Int32Array(source.length).fill(-2);
+  const space = new Int32Array(source.length + 1).fill(source.length);
+  const open: number[] = [];
+  for (let index = 0; index < source.length; index++) {
+    const char = source[index];
+    if (char === "\\" && /[!-/:-@[-`{-~]/.test(source[index + 1] ?? "")) index++;
+    else if (char === "(") { close[index] = -1; open.push(index); }
+    else if (char === ")" && open.length) close[open.pop()!] = index;
+  }
+  for (let index = source.length - 1; index >= 0; index--) space[index] = /\s/.test(source[index]) ? index : space[index + 1];
+  return parenCache = { source, close, space };
+}
+
 /** 从左括号后开始读网址，区分网址内的括号与外层结束括号 */
 export function inlineLinkDestination(source: string, start: number): { end: number; href: string } | undefined {
+  if (source[start - 1] === "(") {
+    const { close, space } = parenIndex(source);
+    const end = close[start - 1];
+    if (end !== -2) return end > start && space[start] > end ? { end: end + 1, href: source.slice(start, end) } : undefined;
+  }
   let depth = 0;
   for (let index = start; index < source.length; index++) {
     const char = source[index];
@@ -130,7 +153,28 @@ export function inlineLinkDestination(source: string, start: number): { end: num
   }
 }
 
-const LINK_LABEL = /\[((?:\\.|[^\\\]])*)\]\(/sy;
+// 一次算出每个位置之后第一个未转义的 ]，以及后面紧跟 ] 的那个，免得每个未闭合的 [ 都扫到串尾
+let bracketCache: { source: string; close: Int32Array; double: Int32Array } | undefined;
+function bracketIndex(source: string) {
+  if (bracketCache?.source === source) return bracketCache;
+  const escaped = new Uint8Array(source.length);
+  for (let index = 0; index < source.length - 1; index++) if (source[index] === "\\") escaped[++index] = 1;
+  const close = new Int32Array(source.length + 1).fill(-1);
+  const double = new Int32Array(source.length + 1).fill(-1);
+  for (let index = source.length - 1; index >= 0; index--) {
+    const closing = source[index] === "]" && !escaped[index];
+    close[index] = closing ? index : close[index + 1];
+    double[index] = closing && source[index + 1] === "]" ? index : double[index + 1];
+  }
+  return bracketCache = { source, close, double };
+}
+
+/** [[ 开头的关联：返回关联文字和结束位置；文字不能为空，到第一个未转义的 ]] 为止 */
+function readMention(source: string, start: number): { label: string; end: number } | undefined {
+  if (source[start] !== "[" || source[start + 1] !== "[") return;
+  const close = bracketIndex(source).double[start + 2] ?? -1;
+  if (close > start + 2) return { label: source.slice(start + 2, close), end: close + 2 };
+}
 
 function validLinkLabel(source: string, start: number, end: number): boolean {
   if (start === end) return false;
@@ -142,10 +186,12 @@ function validLinkLabel(source: string, start: number, end: number): boolean {
 }
 
 function readInlineLink(source: string, start: number, image: boolean) {
-  LINK_LABEL.lastIndex = start;
-  const label = LINK_LABEL.exec(source)?.[1];
-  if (label === undefined || !image && !validLinkLabel(source, start + 1, start + 1 + label.length)) return;
-  const destination = inlineLinkDestination(source, LINK_LABEL.lastIndex);
+  if (source[start] !== "[") return;
+  const close = bracketIndex(source).close[start + 1] ?? -1;
+  if (close < 0 || source[close + 1] !== "(") return;
+  const label = source.slice(start + 1, close);
+  if (!image && !validLinkLabel(source, start + 1, close)) return;
+  const destination = inlineLinkDestination(source, close + 2);
   if (destination) return { ...destination, label };
 }
 
@@ -156,6 +202,8 @@ const TAG_LEFT_SEP = TAG_SEP + "\\u4e00-\\u9fa5";
 const TAG = new RegExp(`(^|[${TAG_LEFT_SEP}])(#[^#${TAG_SEP}]+?)(?=$|[${TAG_SEP}])`, "g");
 const ESCAPED_HASH = String.fromCharCode(0xe000 + "#".charCodeAt(0));
 const TAG_BOUNDARY = "\u200b\u200b";
+/** 读出时隔开文字末尾的“!”和紧随的链接，免得写回时被当成图片；写入时移除 */
+export const LINK_AFTER_BANG = TAG_BOUNDARY;
 const tagLeft = new RegExp(`[${TAG_LEFT_SEP}]`);
 const tagRight = new RegExp(`[${TAG_SEP}]`);
 
@@ -256,7 +304,6 @@ type InlineAtom = { code: string } | { literal: string } | { mention: string } |
 function protectInline(source: string, atoms: InlineAtom[]): string {
   const codeSpans = new Map(inlineCodeSpans(source).map((span) => [span.start, span]));
   const marker = /\\([!-/:-@[-`{-~])|\[|`+|[\x00\x01-]/g;
-  const mention = /\[\[((?:\\.|[^\\\]]|\](?!\]))+)\]\]/sy;
   let cursor = 0;
   let protectedText = "";
   for (let match; (match = marker.exec(source));) {
@@ -269,11 +316,10 @@ function protectInline(source: string, atoms: InlineAtom[]): string {
       end = code.end;
     } else if (match[0] === "[" || match[0] === "\\!" && source[end] === "[") {
       const escapedImage = match[0] === "\\!";
-      mention.lastIndex = index;
-      const reference = !escapedImage && mention.exec(source);
+      const reference = escapedImage ? undefined : readMention(source, index);
       if (reference) {
-        atom = { mention: unescapeMarkdown(reference[1]) };
-        end = mention.lastIndex;
+        atom = { mention: unescapeMarkdown(reference.label) };
+        end = reference.end;
       } else {
         const link = readInlineLink(source, escapedImage ? end : index, escapedImage);
         if (link) {
@@ -356,6 +402,7 @@ const INLINE = new RegExp([
 ].join("|"), "gs");
 
 export function renderRichText(raw: string, resolveMention: (label: string) => MentionTarget): string {
+  raw = raw.replaceAll("!" + LINK_AFTER_BANG + "[", "![");
   if (!/[\\[`*~=<{#\x00\x01-]/.test(raw)) return span("", raw);
   const atoms: InlineAtom[] = [];
   return renderInline(pairEmphasis(protectInline(raw, atoms)), [], atoms, resolveMention) || "<span></span>";
