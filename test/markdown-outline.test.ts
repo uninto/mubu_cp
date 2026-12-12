@@ -92,3 +92,14 @@ test("空输入返回空大纲", () => {
   assert.deepEqual(markdownToOutline(""), []);
   assert.deepEqual(markdownToOutline("\n  \n"), []);
 });
+
+
+test("多行顶层节点首行保留行尾空白和行内代码里的 #，单行标题仍去掉结尾的 #", async () => {
+  const { docToMarkdown } = await import("../src/markdown.ts");
+  for (const [html, text] of [["<span>a  \nb</span>", "a  \nb"], ['<span class="codespan">echo #\nls</span>', "`echo #\nls`"]]) {
+    assert.equal(markdownToOutline(docToMarkdown("T", [{ id: "x", text: html }]))[0].children[0].text, text);
+  }
+  assert.deepEqual(markdownToOutline("## 标题 ##"), [n("标题")]);
+  // 手写的结尾 # 在有续行时同样去掉
+  assert.equal(markdownToOutline("## Title ##\n  more")[0].text, "Title\nmore");
+});

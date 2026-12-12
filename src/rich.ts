@@ -68,8 +68,9 @@ export function inlineCodeSpans(source: string, protectedRanges?: { start: numbe
   const runs = hasCode ? (hasLink ? bracketIndex(source).runs : backtickRuns(source)) : [];
   if (runs.length < 2 && !protectedRanges) return [];
   const spans: { start: number; end: number; text: string }[] = [];
-  const linkStart = /\\[!-/:-@[-`{-~]|!?\[/g;
-  let nextMarker = hasLink || source.includes("]]") ? linkStart.exec(source) : null;
+  // 公式与链接一样占用范围：公式里的反引号不与外面的配对，公式里的图片也不拆出
+  const linkStart = /\\[!-/:-@[-`{-~]|!?\[|\{formula:/g;
+  let nextMarker = hasLink || source.includes("]]") || source.includes("{formula:") ? linkStart.exec(source) : null;
   let linkEnd = 0;
   for (let index = 0; index < runs.length || protectedRanges && nextMarker; index++) {
     const opening = runs[index];
@@ -77,7 +78,8 @@ export function inlineCodeSpans(source: string, protectedRanges?: { start: numbe
     while (nextMarker && (!opening || nextMarker.index < opening.index)) {
       const { 0: mark, index: start } = nextMarker;
       const escapedImage = mark === "\\!" && source[linkStart.lastIndex] === "[";
-      let end = mark === "[" ? readMention(source, start)?.end : undefined;
+      const formulaClose = mark === "{formula:" ? formulaEnd(source, linkStart.lastIndex) : undefined;
+      let end = mark === "[" ? readMention(source, start)?.end : formulaClose !== undefined ? formulaClose + 1 : undefined;
       if (!end && hasLink && (escapedImage || mark === "[" || mark === "![")) {
         const bracket = escapedImage ? linkStart.lastIndex : linkStart.lastIndex - 1;
         end = readInlineLink(source, bracket, mark !== "[")?.end;
@@ -325,13 +327,24 @@ export function taskDate({ due, remind }: Pick<RichPrefix, "due" | "remind">): T
   return { deadline, remindAt, deadlineType: timed ? "datetime" : "date", remindType: remind ?? "" };
 }
 
-type InlineAtom = { code: string } | { literal: string } | { mention: string } | { label: string; href: string };
+type InlineAtom = { code: string } | { literal: string } | { mention: string } | { label: string; href: string } | { formula: string };
+
+/** {formula:LaTeX} 的结束位置：按花括号配对，反斜杠后的字符（如 \{、\\）不计；不配对时返回 undefined */
+export function formulaEnd(source: string, start: number): number | undefined {
+  let depth = 1;
+  for (let index = start; index < source.length; index++) {
+    const char = source[index];
+    if (char === "\\") index++;
+    else if (char === "{") depth++;
+    else if (char === "}" && --depth === 0) return index;
+  }
+}
 
 // 先把代码、链接、关联保留下来，格式标记不会误匹配其中的星号和反斜杠。
 function protectInline(source: string, atoms: InlineAtom[]): string {
   const codeSpans = inlineCodeSpans(source);
   const hasLink = source.includes("](");
-  const marker = /\\([!-/:-@[-`{-~])|\[|`+|[\x00\x01-]/g;
+  const marker = /\\([!-/:-@[-`{-~])|\[|`+|[\x00\x01-]|\{formula:/g;
   let cursor = 0;
   let codeIndex = 0;
   let protectedText = "";
@@ -357,6 +370,13 @@ function protectInline(source: string, atoms: InlineAtom[]): string {
           atom = escapedImage ? { literal: unescapeMarkdown(source.slice(index, end)) }
             : { label: unescapeMarkdown(link.label), href: unescapeMarkdown(link.href) };
         }
+      }
+    } else if (match[0] === "{formula:") {
+      // 公式内容原样保留，不解析其中的格式符号
+      const close = formulaEnd(source, end);
+      if (close !== undefined) {
+        atom = { formula: source.slice(end, close) };
+        end = close + 1;
       }
     } else if (!match[1] && match[0][0] !== "`") {
       atom = { literal: match[0] };
@@ -441,7 +461,8 @@ export function renderRichText(raw: string, resolveMention: (label: string) => M
 function renderInline(source: string, classes: string[], atoms: InlineAtom[], resolveMention: (label: string) => MentionTarget): string {
   const wrap = (value: string) => textWithTags(classes.join(" "), value.replace(/\x01\d+:(bold italic|bold|italic|\/[123])\x01/g,
     (_, mark: string) => "*".repeat(mark[0] === "/" ? Number(mark[1]) : EMPHASIS.indexOf(mark))));
-  const nested = (value: string, cls: string) => renderInline(value, [...classes, cls], atoms, resolveMention);
+  // 嵌套的同种格式（如斜体里的粗斜体）只保留一个 class，幕布不认重复的 class
+  const nested = (value: string, cls: string) => renderInline(value, [...new Set([...classes, ...cls.split(" ")])], atoms, resolveMention);
   let html = "";
   let last = 0;
   for (const match of source.matchAll(INLINE)) {
@@ -469,6 +490,10 @@ function renderInline(source: string, classes: string[], atoms: InlineAtom[], re
 function renderAtom(atom: InlineAtom, classes: string[], resolveMention: (label: string) => MentionTarget): string {
   if ("code" in atom) return span([...classes, "codespan"].join(" "), atom.code);
   if ("literal" in atom) return span(classes.join(" "), atom.literal);
+  if ("formula" in atom) {
+    // 幕布公式：LaTeX 以 URL 编码存在 data-raw，可见内容是零宽空格
+    return `<span class="${[...classes, "formula"].join(" ")}" data-raw="${escapeAttr(encodeURIComponent(atom.formula))}" contenteditable="false">\u{200b}</span>`;
+  }
   if ("mention" in atom) {
     const { docId, nodeId, label } = resolveMention(atom.mention);
     const dataText = encodeURIComponent(JSON.stringify([{ type: 1, text: label, style: {} }]));

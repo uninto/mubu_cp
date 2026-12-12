@@ -336,10 +336,15 @@ async function readLocalImage(src: string): Promise<LocalImage> {
 }
 
 /** 所有附件都可读后再上传，同一来源只处理一次。 */
-async function loadImages(sources: string[], validatedImages?: Map<string, LocalImage>): Promise<Map<string, ImageFile>> {
+async function loadImages(sources: string[], validatedImages?: Map<string, LocalImage | ImageFile>): Promise<Map<string, ImageFile>> {
   const files = new Map<string, ImageFile>();
   const local = new Map<string, LocalImage>();
-  const unique = [...new Set(sources)];
+  // 建文档前已上传或核对过的图片直接复用，不再请求
+  const unique = [...new Set(sources)].filter((src) => {
+    const known = validatedImages?.get(src);
+    if (known && "uri" in known) files.set(src, known);
+    return !files.has(src);
+  });
   // 幕布图片是读请求，交给队列并发；遇到 429 时排队中的请求不会发出。
   const remote = Promise.allSettled(unique.filter(src => src.startsWith(IMAGE_HOST)).map(async src => {
     const size = await request(src, {}, async resp => {
@@ -353,7 +358,7 @@ async function loadImages(sources: string[], validatedImages?: Map<string, Local
   }));
   try {
     for (const src of unique) {
-      if (!src.startsWith(IMAGE_HOST)) local.set(src, validatedImages?.get(src) ?? await readLocalImage(src));
+      if (!src.startsWith(IMAGE_HOST)) local.set(src, validatedImages?.get(src) as LocalImage | undefined ?? await readLocalImage(src));
     }
   } catch (error) {
     await remote;
@@ -557,25 +562,24 @@ export function mentionResolver(docId: string, existing: MubuNode[], prepared: P
   return buildMentionResolver(docId, lazyLabelIndex(existing, prepared), external);
 }
 
-/** 创建文档前检查初始正文，跨文档关联也先读目标文档核对，免得建了空文档才报错。 */
-export async function validateNewOutline(outline: OutlineItem[]): Promise<{ images: Map<string, LocalImage>; docs: ExternalDocs }> {
+/** 创建文档前检查初始正文，跨文档关联也先读目标文档核对，图片也先核对和上传，免得建了空文档才报错。 */
+export async function validateNewOutline(outline: OutlineItem[]): Promise<{ images: Map<string, ImageFile>; docs: ExternalDocs }> {
   const { prepared, mentionTexts } = prepareOutline(outline);
   const docs: ExternalDocs = new Map();
   const resolve = await resolveMentions("", [], prepared, mentionTexts, docs);
-  const localSources = new Set<string>();
+  const sources = new Set<string>();
   const validateNode = ({ id, item, prefix, children }: PreparedNode) => {
     if (item.rich) {
       taskDate(prefix);
       if (!item.table && !item.code) renderRichText(prefix.text, label => resolve(label, id));
       if (item.note) renderRichText(item.note, resolve);
     }
-    for (const src of item.images ?? []) {
-      if (!src.startsWith(IMAGE_HOST)) localSources.add(src);
-    }
+    for (const src of item.images ?? []) sources.add(src);
     children.forEach(validateNode);
   };
   prepared.forEach(validateNode);
-  const images = new Map(await Promise.all([...localSources].map(async (src) => [src, await readLocalImage(src)] as const)));
+  // 上传后建文档失败只会留下没被引用的图片，不影响数据
+  const images = sources.size ? await loadImages([...sources]) : new Map<string, ImageFile>();
   return { images, docs };
 }
 
@@ -683,7 +687,7 @@ async function submitAndRead(
 
 // 在文档末尾追加顶层节点，提交后回读确认已持久化。
 export async function appendOutlineNodes(
-  docId: string, outline: OutlineItem[], memberId: string, validatedImages?: Map<string, LocalImage>, knownDocs?: ExternalDocs,
+  docId: string, outline: OutlineItem[], memberId: string, validatedImages?: Map<string, LocalImage | ImageFile>, knownDocs?: ExternalDocs,
   /** 刚建好的文档实测版本为 0、没有大纲，免读一次；不符时幕布按版本拒绝提交，不会写错 */
   fresh = false,
 ): Promise<WriteResult> {

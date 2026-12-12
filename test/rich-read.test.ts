@@ -571,3 +571,67 @@ test("findNode 按纯文字或带格式的写法定位唯一节点，并给出�
   assert.throws(() => findNode(nodes, "重名"), /2 个/);
   assert.throws(() => findNode(nodes, "不存在"), /找不到/);
 });
+
+
+test("幕布公式读出为 {formula:LaTeX}，写回仍是公式，外层格式和嵌套花括号都保留", () => {
+  const html = '<span class="bold">上标，如</span><span class="bold formula" data-raw="x%5E%7B2%7D" contenteditable="false">\u{200b}</span>';
+  const rich = htmlToRich(html);
+  assert.equal(rich, "**上标，如{formula:x^{2}}**");
+  const back = renderRichText(rich, () => assert.fail("没有关联"));
+  assert.match(back, /<span class="bold formula" data-raw="x%5E%7B2%7D" contenteditable="false">[^<]*<\/span>/);
+  assert.equal(htmlToRich(back), rich);
+  // 公式里的格式符号、转义花括号原样保留，不被当成格式
+  for (const latex of ["\\frac{a*b}{c_1}", "\\{x\\}", "[a](https://x.org) `c` ==d=="]) {
+    const rendered = renderRichText(`前{formula:${latex}}后`, () => assert.fail("没有关联"));
+    assert.equal(decodeURIComponent(rendered.match(/data-raw="([^"]*)"/)![1]), latex);
+    assert.equal(htmlToRich(rendered), `前{formula:${latex}}后`);
+  }
+  // 节点开头的公式经过整篇读出和写回仍是公式
+  const [{ children: [node] = [] }] = richOutline(markdownToOutline(docToMarkdown("T", [{ id: "a", text: back.replace(/^<span class="bold">上标，如<\/span>/, "") }])));
+  assert.match(renderRichText(node.text, () => assert.fail("没有关联")), /class="bold formula" data-raw="x%5E%7B2%7D"/);
+  // 字面文字、未配对的写法和代码里的写法都不是公式
+  assert.equal(htmlToRich("<span>{formula:x}</span>"), "\\{formula:x}");
+  for (const literal of ["\\{formula:x}", "{formula:x", "`{formula:x}`"]) {
+    assert.doesNotMatch(renderRichText(literal, () => assert.fail("没有关联")), /formula"/);
+  }
+  // 属性顺序不同也能识别
+  assert.equal(htmlToRich('<span data-raw="%5Cpm" class="formula">\u{200b}</span>'), "{formula:\\pm}");
+});
+
+test("嵌套斜体不产生重复 class，读出写回保持粗斜体；已存的重复 class 按一层读出", () => {
+  const html = renderRichText("***a *b****", () => assert.fail("没有关联"));
+  for (const [, classes] of html.matchAll(/class="([^"]*)"/g)) {
+    const list = classes.split(" ").filter(Boolean);
+    assert.equal(new Set(list).size, list.length, classes);
+  }
+  // 斜体两侧的空白读出时移到标记外（写入语法要求），文字和 b 的粗斜体不变
+  const back = renderRichText(htmlToRich(html), () => assert.fail("没有关联"));
+  assert.equal(htmlToText(back), htmlToText(html));
+  assert.match(back, /<span class="bold italic">b<\/span>$/);
+  assert.equal(htmlToRich('<span class="bold italic italic">b</span>'), "***b***");
+});
+
+test("本地图片路径含空格时明确报错，代码里的写法和描述不受影响", () => {
+  assert.throws(() => splitImages("![a](/my pic.png)"), /路径含空格/);
+  assert.throws(() => splitImages("前 ![截图](~/截图 1.png) 后"), /路径含空格/);
+  assert.deepEqual(splitImages("`![a](/my pic.png)`"), { text: "`![a](/my pic.png)`", images: [] });
+  assert.doesNotThrow(() => splitImages("![a](/my pic.png)", false));
+  assert.deepEqual(splitImages("![a](/ok.png)"), { text: "", images: ["/ok.png"] });
+  // 带链接标题的报不支持标题，不误报路径含空格
+  assert.throws(() => splitImages('see ![x](/a.png "t")'), (error: Error) => /不支持链接标题/.test(error.message) && !/含空格/.test(error.message));
+});
+
+test("公式里的反引号和图片写法属于公式，不影响外面的代码，也不上传", () => {
+  const html = renderRichText("{formula:a`b} and `c`", () => assert.fail("没有关联"));
+  assert.equal(decodeURIComponent(html.match(/data-raw="([^"]*)"/)![1]), "a`b");
+  assert.match(html, /class="codespan">c</);
+  assert.deepEqual(splitImages("{formula:![a](/b.png)}"), { text: "{formula:![a](/b.png)}", images: [] });
+  // 公式外的图片照常拆出
+  assert.deepEqual(splitImages("{formula:x} ![a](/b.png)"), { text: "{formula:x}", images: ["/b.png"] });
+});
+
+test("无法写回的公式读出时明确标出，不悄悄变成普通文字", () => {
+  const rich = htmlToRich(`<span class="formula" data-raw="${encodeURIComponent("a\\")}">\u{200b}</span>`);
+  assert.match(rich, /⚠ 公式花括号不配对，无法写回/);
+  assert.doesNotMatch(rich, /^\$/);
+});

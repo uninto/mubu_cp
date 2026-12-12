@@ -73,12 +73,12 @@ export const INSTRUCTIONS = `幕布（mubu.com）大纲笔记。文档和文件�
 格式语法（content_format=markdown 时写入；mubu_get_doc 按同一语法读出，可原样写回）：
 - 结构：缩进列表即父子节点；读出时顶层节点写成“## 文字”，不代表标题（标题用 {h1}-{h3}）。节点下一行缩进写“> 文字”作描述。代码块写成带换行的纯文本节点（去掉围栏和语言标记，保留换行和缩进，不解析格式），可用来写多行段落。
 - 表格：Markdown 表格写成幕布原生表格，单元格为纯文本，| 和 \` 前加 \\，开头标记写在表头首个 | 前。单元格内的 <br> 可由 MCP 读回，但幕布网页版会把两行连在一起。需要分行显示时请拆成多行表格。
-- 行内：**粗** *斜* ***粗斜*** ~~删除~~ \`代码\` [=挖空=] <u>下划线</u> ==高亮== {red|yellow|green|blue|purple}字色{/同色} {bg-red|grey|olive|blue|pink|cyan}背景{/bg-同色}，可嵌套，如 **[[节点]]**。
+- 行内：**粗** *斜* ***粗斜*** ~~删除~~ \`代码\` [=挖空=] <u>下划线</u> ==高亮== {red|yellow|green|blue|purple}字色{/同色} {bg-red|grey|olive|blue|pink|cyan}背景{/bg-同色} {formula:LaTeX}公式（花括号须配对，如 {formula:x^{2}}），可嵌套，如 **[[节点]]**。
 - 链接与关联：[文字](https://…)；[[本文档节点文字]]、[[文档ID#节点文字]]，目标文字须完全相同且唯一。
 - 标签：#标签，# 前须是开头、空白、标点或汉字，到空白或标点为止（C# 不算）。
 - 节点开头标记，可连写：{h1}-{h3} 标题，{emoji:💡} 图标，“[ ] ”/“[x] ”待办，{due:2026-01-31} 或 {due:2026-01-31 09:30} 截止（本机时区，自动成为待办），{remind:类型} 提醒。
   带时间的提醒：on_target_time before_5_min before_10_min before_30_min before_1_hour before_2_hour before_1_day before_2_day；只有日期的：day_09_00 before_1_day_09_00 before_2_day_09_00 before_3_day_09_00 before_7_day_09_00。
-- 图片：![说明](/绝对路径或~/路径) 上传 PNG/JPEG/GIF 挂到节点；套在链接里的图片同样挂到节点，链接文字换成图片说明；读出的幕布图片网址可原样写回；外部图片转为链接。描述里的图片不上传：网络图片转链接，本地图片保留为文字。
+- 图片：![说明](/绝对路径或~/路径) 上传（路径不能含空格） PNG/JPEG/GIF 挂到节点；套在链接里的图片同样挂到节点，链接文字换成图片说明；读出的幕布图片网址可原样写回；外部图片转为链接。描述里的图片不上传：网络图片转链接，本地图片保留为文字。
 - 字面符号前加 \\，如 \\*\\* \\[[ \\# \\\\；读出结果中的字面符号同样带 \\。`;
 const contentFormat = z.enum(["text", "markdown"]).optional();
 
@@ -224,12 +224,12 @@ export function registerTools(server: McpServer): void {
     requireName(name);
     const outline: OutlineItem[] = content_format === "markdown" ? richOutline(markdownToOutline(content ?? ""))
       : content ? [{ text: content }] : [];
-    // 正文校验（可能读关联文档和本地图片）与父目录检查互不依赖，并发进行；都在建文档之前
-    const [validated, memberId] = await Promise.all([
-      content_format === "markdown" ? validateNewOutline(outline) : undefined,
+    // 正文校验会上传本地图片，须等父目录检查通过后再做，免得目录不存在时留下孤立图片；都在建文档之前
+    const [memberId] = await Promise.all([
       outline.length ? collaborationMemberId() : null,
       ensureFolder(folder_id || "0"),
     ]);
+    const validated = content_format === "markdown" ? await validateNewOutline(outline) : undefined;
     const data = await apiPost<CreatedEntry | null>("/v3/api/list/create_doc", { folderId: folder_id || "0", name });
     const id = data?.doc?.id || data?.id;
     if (!id) throw new Error("幕布未返回新文档 ID，无法确认创建结果");
@@ -329,6 +329,7 @@ export function registerTools(server: McpServer): void {
     if (content_format === "markdown" && note !== undefined) {
       throw new Error("markdown 格式不支持 note 参数，请在节点下一行缩进写「> 描述」");
     }
+    if (content_format !== "markdown" && body === "" && !note) throw new Error("内容为空，没有可追加的节点");
     const outline: OutlineItem[] = content_format === "markdown" ? richOutline(markdownToOutline(body)) : [{ text: body, note }];
     if (!outline.length) throw new Error("Markdown 内容为空，没有可追加的节点");
     const memberId = await collaborationMemberId();

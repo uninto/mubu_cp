@@ -443,19 +443,20 @@ test("初始正文的跨文档关联在创建前校验，目标不存在时不�
   assert.ok(!calls.some((path) => path.endsWith("/create_doc")), "关联目标不存在不能留下空文档");
 });
 
-test("文档已建好但正文提交前失败时，提示正文未写入而不是未确认", async (t) => {
+// 图片在建文档前就核对（见"新建文档前先检查幕布图片"），建好后正文仍可能被幕布明确拒绝
+test("文档已建好但幕布明确拒绝正文时，提示正文未写入而不是未确认，不重发", async (t) => {
   const calls: string[] = [];
   process.env.MUBU_JWT_TOKEN = "offline-test";
   t.mock.method(globalThis, "fetch", async (url: string) => {
     const path = new URL(url).pathname;
     calls.push(path);
-    if (!url.includes("api2.mubu.com")) return new Response("gone", { status: 404 });
+    if (path.endsWith("/events")) return Response.json({ code: 1, msg: "拒绝" });
     const data = path.endsWith("/info") ? { id: "M" } : path.endsWith("/create_doc") ? { id: "NEW" } : { baseVersion: 0, definition: { nodes: [] } };
     return Response.json({ code: 0, data });
   });
-  await assert.rejects(handlers.get("mubu_create_doc")!({ name: "t", content_format: "markdown", content: "- ![图](https://document-image.imubu.com/x.png)" }),
+  await assert.rejects(handlers.get("mubu_create_doc")!({ name: "t", content_format: "markdown", content: "- 甲" }),
     (error: Error) => /文档已创建，ID: NEW；初始正文未写入/.test(error.message));
-  assert.ok(!calls.some((path) => path.endsWith("/events")));
+  assert.equal(calls.filter((path) => path.endsWith("/events")).length, 1);
 });
 
 test("新建文件夹先确认父文件夹存在，并从两种返回格式取新 ID", async (t) => {
@@ -515,7 +516,7 @@ test("列表里名称为空或缺失的条目显示为（无标题）", async (t
   assert.match(listed, /D \| （无标题） \|/);
 });
 
-test("建文档前的正文校验与父目录检查并发进行，校验完成前不建文档", async (t) => {
+test("建文档前先确认父目录再校验正文（校验会上传图片），校验完成前不建文档", async (t) => {
   process.env.MUBU_JWT_TOKEN = "offline-test";
   const calls: string[] = [];
   let release!: () => void;
@@ -532,9 +533,9 @@ test("建文档前的正文校验与父目录检查并发进行，校验完成�
     return Response.json({ code: 0, data: path.endsWith("/info") ? { id: "M" } : {} });
   });
   const pending = handlers.get("mubu_create_doc")!({ name: "t", folder_id: "F", content_format: "markdown", content: "- 见 [[other#目标]]" });
-  for (let i = 0; i < 100 && !calls.includes("list/get"); i++) await new Promise((resolve) => setImmediate(resolve));
-  // 关联文档还没读完，父目录检查已经发出，但还不能建文档
-  assert.ok(calls.includes("edit/get:other") && calls.includes("list/get"), calls.join(","));
+  for (let i = 0; i < 100 && !calls.includes("edit/get:other"); i++) await new Promise((resolve) => setImmediate(resolve));
+  // 父目录检查在前，关联文档还没读完时不能建文档
+  assert.ok(calls.indexOf("list/get") < calls.indexOf("edit/get:other"), calls.join(","));
   assert.ok(!calls.includes("list/create_doc"));
   release();
   await assert.rejects(pending, /未返回新文档 ID/);
@@ -575,4 +576,51 @@ test("建文档时跨文档关联的目标文档只读一次", async (t) => {
   const created: unknown[] = [];
   await handlers.get("mubu_create_doc")!({ name: "t", content_format: "markdown", content: "- 见 [[other#目标]]" });
   assert.equal(reads.filter((id) => id === "other").length, 1);
+});
+
+
+test("text 格式追加空字符串时报错，不发请求", async (t) => {
+  const calls: string[] = [];
+  stubApi(t, (path) => { calls.push(path); return {}; });
+  await assert.rejects(handlers.get("mubu_write_doc")!({ doc_id: "D", text: "" }), /内容为空/);
+  assert.deepEqual(calls, []);
+  // 只有描述时仍可写入，不报内容为空
+  await assert.rejects(handlers.get("mubu_write_doc")!({ doc_id: "D", text: "", note: "补充" }), (error: Error) => !/内容为空/.test(error.message));
+});
+
+test("父目录不存在时不上传本地图片", async (t) => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(tmpdir() + "/mubu-img-");
+  writeFileSync(dir + "/a.gif", Buffer.from("R0lGODdhAQABAIAAAAAAAAAAACH5BAkAAAAALAAAAAABAAEAAAICRAEAOw==", "base64"));
+  const calls: string[] = [];
+  stubApi(t, (path) => { calls.push(path); return path.endsWith("/info") ? { id: "M" } : { folders: [], documents: [] }; });
+  await assert.rejects(handlers.get("mubu_create_doc")!({ folder_id: "bad", name: "t", content: `- ![a](${dir}/a.gif)`, content_format: "markdown" }));
+  assert.ok(!calls.some((path) => path.endsWith("/upload_img_base64")), calls.join(","));
+});
+
+test("新建文档前先检查幕布图片、上传本地图片，失败时不建文档", async (t) => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(tmpdir() + "/mubu-img-");
+  const gif = Buffer.from("R0lGODdhAQABAIAAAAAAAAAAACH5BAkAAAAALAAAAAABAAEAAAICRAEAOw==", "base64");
+  writeFileSync(dir + "/a.gif", gif);
+  process.env.MUBU_JWT_TOKEN = "offline-test";
+  for (const [content, failure] of [
+    ["- 图 ![x](https://document-image.imubu.com/missing.png)", /HTTP 404/],
+    [`- 图 ![x](${dir}/a.gif)`, /上传被拒/],
+  ] as const) {
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      const path = new URL(url).pathname;
+      calls.push(path);
+      if (path === "/missing.png") return new Response(null, { status: 404 });
+      if (path.endsWith("/upload_img_base64")) return Response.json({ code: 1, msg: "上传被拒" });
+      if (path.endsWith("/info")) return Response.json({ code: 0, data: { id: "M" } });
+      return Response.json({ code: 0, data: { id: "NEW" } });
+    });
+    await assert.rejects(handlers.get("mubu_create_doc")!({ name: "t", content, content_format: "markdown" }), failure);
+    assert.ok(!calls.some((path) => path.endsWith("/create_doc")), calls.join(","));
+    t.mock.restoreAll();
+  }
 });

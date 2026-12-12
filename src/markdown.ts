@@ -1,5 +1,5 @@
 // 幕布大纲与 Markdown 的双向转换
-import { inlineCodeSpans, inlineLinkDestination, LINK_AFTER_BANG, parseRichPrefix, tagBoundary, unescapeMarkdown } from "./rich.ts";
+import { formulaEnd, inlineCodeSpans, inlineLinkDestination, LINK_AFTER_BANG, parseRichPrefix, tagBoundary, unescapeMarkdown } from "./rich.ts";
 import { isTable, readTable, TableError } from "./table.ts";
 
 /** 待写入幕布的大纲节点（纯文本，写入时再转成幕布的 HTML） */
@@ -20,6 +20,8 @@ export interface OutlineItem {
 export const IMAGE_HOST = "https://document-image.imubu.com/";
 
 const IMAGE_LABEL = /^!\[((?:\\.|[^\]\\])*)\]\(/;
+// 标签不跨方括号和换行，未闭合的 ![ 很多时也只扫到下一个方括号为止
+const SPACED_LOCAL_IMAGE = /!\[(?:\\.|[^\]\[\\\n])*\]\(((?:\/(?!\/)|~\/)[^()\n]*?\s[^()\n]*)\)/y;
 const isLocalImage = (src: string) => /^(?:\/(?!\/)|~\/)/.test(src);
 // 图片说明是字面文字，复制到外链时不能让反引号与原图片里的反引号配对。
 const escapeLinkLabel = (label: string) => label.replace(/\\.|[`\[\]]/g, token => token.length === 1 ? "\\" + token : token);
@@ -120,7 +122,7 @@ export function splitImages(value: string, attach = true): { text: string; image
     const range = rangeAt(start);
     if (range) {
       marker.lastIndex = range.end;
-      if ("text" in range) continue;
+      if ("text" in range || value.startsWith("{formula:", range.start)) continue;
       if (token !== "![") {
         flushLabels();
         continue;
@@ -130,6 +132,13 @@ export function splitImages(value: string, attach = true): { text: string; image
       const image = { start, end: range.end, alt: label[1], href: value.slice(start + label[0].length, range.end - 1) };
       if (labels.length) labels[labels.length - 1].images.push(image);
       else emit(image, false);
+    } else if (token === "![") {
+      // 路径含空格的本地图片不是合法写法，会被当成文字写入；要上传时明确报错，不悄悄降级
+      SPACED_LOCAL_IMAGE.lastIndex = start;
+      const spaced = attach && SPACED_LOCAL_IMAGE.exec(value);
+      const titled = spaced && /^(\S+)\s+(?:"[^"\n]*"|'[^'\n]*')$/.exec(spaced[1]);
+      if (titled) throw new Error(`本地图片不支持链接标题：${spaced[1]}。请去掉标题，写成 ![说明](${titled[1]})`);
+      if (spaced) throw new Error(`本地图片路径含空格，无法上传：${spaced[1]}。请把文件改成不含空格的名字后再写入`);
     } else if (token === "[") {
       labels.push({ start, images: [], brackets: [] });
     } else if (token === "]") {
@@ -234,7 +243,7 @@ export function htmlToText(html: string | undefined): string {
   if (rows) return rows.map(row => row.join("\t")).join("\n");
   return html
     // 幕布公式：LaTeX 以 URL 编码存在 data-raw，可见内容只是零宽空格
-    .replace(/<span[^>]*\bformula\b[^>]*\bdata-raw="([^"]*)"[^>]*>.*?<\/span>/gi, (_, raw: string) => {
+    .replace(/<span\b(?=[^>]*\bclass="[^"]*\bformula\b)[^>]*\bdata-raw="([^"]*)"[^>]*>.*?<\/span>/gi, (_, raw: string) => {
       try {
         return `$${decodeURIComponent(raw)}$`;
       } catch {
@@ -296,6 +305,15 @@ export function htmlToRich(html: string | undefined, docId?: string): string {
   const paragraphs = html.replace(/<\/p>\s*<p\b[^>]*>/gi, "\n");
   return joinPieces((paragraphs.match(TOP_LEVEL) ?? []).flatMap((part): Piece[] => {
     const classes = (part.match(/^<(?:a|span)\b[^>]*?\bclass="([^"]*)"/)?.[1] ?? "").split(/\s+/).filter(Boolean);
+    if (classes.includes("formula")) {
+      // 公式写成 {formula:LaTeX}，写回时还原成幕布公式；花括号不配对的无法写回，读出时明确标出，不悄悄降级成文字
+      const raw = part.match(/\bdata-raw="([^"]*)"/)?.[1] ?? "";
+      let latex = raw;
+      try { latex = decodeURIComponent(raw); } catch { /* 编码损坏时保留原值 */ }
+      const body = `{formula:${latex}}`;
+      if (formulaEnd(body, 9) === body.length - 1) return [{ marks: marksOf(classes), body }];
+      return [{ marks: marksOf(classes), body: escapeRich(`⚠ 公式花括号不配对，无法写回，请在幕布网页修改：${latex}`) }];
+    }
     const plain = htmlToText(part);
     if (!plain) return [];
     if (classes.includes("codespan")) {
@@ -327,7 +345,8 @@ export function htmlToRich(html: string | undefined, docId?: string): string {
 }
 
 // 不认识的 class（如 content-link、node-mention）不加标记
-const marksOf = (classes: string[]) => classes.map(marksFor).filter((marks) => marks !== undefined);
+// 幕布里可能存着重复的 class（如 bold italic italic），同一格式只写一层
+const marksOf = (classes: string[]) => [...new Set(classes)].map(marksFor).filter((marks) => marks !== undefined);
 
 /** 行内代码的写入语法：围栏比正文里最长的反引号串多一个，必要时两侧补空格 */
 function inlineCodeMarkdown(body: string): string {
@@ -597,7 +616,8 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
   const roots: ParsedNode[] = [];
   const headings: { level: number; node: ParsedNode }[] = [];
   const list: { indent: number; node: ParsedNode }[] = [];
-  let paragraph: { parent: ParsedNode | ParsedNode[]; node: ParsedNode; fromHeading?: boolean } | undefined;
+  // rawTitle：顶层节点首行的原文。有续行说明是 get_doc 读出的多行节点，首行按原文写回，不按标题去掉结尾的 # 和空白
+  let paragraph: { parent: ParsedNode | ParsedNode[]; node: ParsedNode; fromHeading?: boolean; rawTitle?: string } | undefined;
   // 最近新建的节点；更深缩进的 > 行挂到它的描述上（标题的缩进记为 -1）
   let last: { indent: number; node: ParsedNode } | undefined;
 
@@ -652,7 +672,7 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
       headings.push({ level, node });
       last = { indent: -1, node };
       // get_doc 使用二级标题承载顶层节点，后续正文行缩进两个空格
-      paragraph = level === 2 && indent === 0 ? { parent: node, node, fromHeading: true } : undefined;
+      paragraph = level === 2 && indent === 0 ? { parent: node, node, fromHeading: true, rawTitle: heading[2] ?? "" } : undefined;
       continue;
     }
 
@@ -698,6 +718,17 @@ export function markdownToOutline(markdown: string): ParsedNode[] {
       last = { indent, node };
       paragraph = { parent: node, node };
     } else if (headingContinuation && paragraph) {
+      if (paragraph.rawTitle !== undefined) {
+        // get_doc 把字面 # 转义成 \#，首行结尾裸露的 # 只可能在跨行的代码或公式里；否则是手写的结尾 #，照常去掉
+        // shortcut: 按未转义反引号的奇偶和未闭合的 {formula: 判断跨行，多反引号围栏的代码里混用单个反引号时可能误判
+        const raw = paragraph.rawTitle;
+        const cut = raw.match(/(?:^|[ \t]+)#+[ \t]*$/)?.index;
+        const before = cut === undefined ? raw : raw.slice(0, cut);
+        const spansLines = (before.match(/(?<!\\)`/g)?.length ?? 0) % 2 === 1
+          || [...before.matchAll(/\{formula:/g)].some(match => formulaEnd(before, match.index + 9) === undefined);
+        paragraph.node.text = spansLines ? raw : before;
+        paragraph.rawTitle = undefined;
+      }
       paragraph.node.text += "\n" + line.slice(2).replace(CONTINUATION_ESCAPE, "$1");
     } else {
       // 前面没有可挂描述的节点时，引用当普通段落，去掉 >
