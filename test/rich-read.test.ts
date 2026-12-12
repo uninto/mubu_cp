@@ -635,3 +635,27 @@ test("无法写回的公式读出时明确标出，不悄悄变成普通文字",
   assert.match(rich, /⚠ 公式花括号不配对，无法写回/);
   assert.doesNotMatch(rich, /^\$/);
 });
+
+test("未闭合的本地图片写法很长时仍在线性时间内处理完", () => {
+  const value = "![a](/" + " a".repeat(100_000);
+  const started = performance.now();
+  assert.deepEqual(splitImages(value), { text: value, images: [] });
+  assert.ok(performance.now() - started < 200, "200 KB 单行应在 200ms 内处理完");
+});
+
+test("路径含括号或说明含方括号的含空格本地图片同样报错", () => {
+  assert.throws(() => splitImages("![a](/Shot (1) x.png)"), /路径含空格/);
+  assert.throws(() => splitImages("![a [b]](/my pic.png)"), /路径含空格/);
+});
+
+test("嵌在其他格式里的公式读出为公式，不降级成文字", () => {
+  const html = '<span class="bold"><span class="formula" data-raw="x%5E%7B2%7D">\u{200b}</span>后</span>';
+  assert.equal(htmlToRich(html), "**{formula:x^{2}}后**");
+  // 外层只有公式时也不丢
+  assert.equal(htmlToRich('<span class="bold"><span class="formula" data-raw="x">\u{200b}</span></span>'), "**{formula:x}**");
+  assert.equal(htmlToRich('<span class="bold"><span class="formula" data-raw="x"></span></span>'), "**{formula:x}**");
+});
+
+test("表格行多出含空格本地图片的列时报列数错误", () => {
+  assert.throws(() => markdownToOutline("| a | b |\n| --- | --- |\n| x | y | ![p](/my pic.png) |"), /列数超过表头/);
+});

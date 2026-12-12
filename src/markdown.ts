@@ -20,8 +20,20 @@ export interface OutlineItem {
 export const IMAGE_HOST = "https://document-image.imubu.com/";
 
 const IMAGE_LABEL = /^!\[((?:\\.|[^\]\\])*)\]\(/;
-// 标签不跨方括号和换行，未闭合的 ![ 很多时也只扫到下一个方括号为止
-const SPACED_LOCAL_IMAGE = /!\[(?:\\.|[^\]\[\\\n])*\]\(((?:\/(?!\/)|~\/)[^()\n]*?\s[^()\n]*)\)/y;
+
+// 每个左括号配对的右括号位置，未闭合为 -1；跳过转义，不跨换行。一次扫描，长行也是线性时间
+function matchPairs(value: string, open: string, close: string): Int32Array {
+  const pairs = new Int32Array(value.length).fill(-1);
+  const stack: number[] = [];
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index];
+    if (char === "\\" && value[index + 1] !== "\n") index++;
+    else if (char === "\n") stack.length = 0;
+    else if (char === open) stack.push(index);
+    else if (char === close && stack.length) pairs[stack.pop()!] = index;
+  }
+  return pairs;
+}
 const isLocalImage = (src: string) => /^(?:\/(?!\/)|~\/)/.test(src);
 // 图片说明是字面文字，复制到外链时不能让反引号与原图片里的反引号配对。
 const escapeLinkLabel = (label: string) => label.replace(/\\.|[`\[\]]/g, token => token.length === 1 ? "\\" + token : token);
@@ -57,6 +69,8 @@ export function splitImages(value: string, attach = true): { text: string; image
   const labels: { start: number; images: InlineImage[]; brackets: number[] }[] = [];
   let text = "";
   let offset = 0;
+  let brackets: Int32Array | undefined;
+  let parens: Int32Array | undefined;
 
   function emit({ start, end, alt, href }: InlineImage, linked: boolean) {
     let space = " ";
@@ -132,13 +146,18 @@ export function splitImages(value: string, attach = true): { text: string; image
       const image = { start, end: range.end, alt: label[1], href: value.slice(start + label[0].length, range.end - 1) };
       if (labels.length) labels[labels.length - 1].images.push(image);
       else emit(image, false);
-    } else if (token === "![") {
-      // 路径含空格的本地图片不是合法写法，会被当成文字写入；要上传时明确报错，不悄悄降级
-      SPACED_LOCAL_IMAGE.lastIndex = start;
-      const spaced = attach && SPACED_LOCAL_IMAGE.exec(value);
-      const titled = spaced && /^(\S+)\s+(?:"[^"\n]*"|'[^'\n]*')$/.exec(spaced[1]);
-      if (titled) throw new Error(`本地图片不支持链接标题：${spaced[1]}。请去掉标题，写成 ![说明](${titled[1]})`);
-      if (spaced) throw new Error(`本地图片路径含空格，无法上传：${spaced[1]}。请把文件改成不含空格的名字后再写入`);
+    } else if (token === "![" && attach) {
+      // 路径含空格的本地图片不是合法写法，会被当成文字写入；要上传时明确报错，不悄悄降级。说明和路径里允许成对的括号
+      brackets ??= matchPairs(value, "[", "]");
+      parens ??= matchPairs(value, "(", ")");
+      const close = brackets[start + 1];
+      const end = close >= 0 && value[close + 1] === "(" ? parens[close + 1] : -1;
+      const path = end >= 0 ? value.slice(close + 2, end) : "";
+      if (isLocalImage(path) && /\s/.test(path)) {
+        const titled = /^(\S+)\s+(?:"[^"\n]*"|'[^'\n]*')$/.exec(path);
+        if (titled) throw new Error(`本地图片不支持链接标题：${path}。请去掉标题，写成 ![说明](${titled[1]})`);
+        throw new Error(`本地图片路径含空格，无法上传：${path}。请把文件改成不含空格的名字后再写入`);
+      }
     } else if (token === "[") {
       labels.push({ start, images: [], brackets: [] });
     } else if (token === "]") {
@@ -295,6 +314,17 @@ function markdownUrl(href: string): string {
   return href.includes("\\") || destination?.end !== href.length + 1 ? href.replace(/[\\()]/g, "\\$&") : href;
 }
 
+const FORMULA_SPAN = /(<span\b(?=[^>]*\bclass="[^"]*\bformula\b)[^>]*>[\s\S]*?<\/span>)/i;
+
+// 公式写成 {formula:LaTeX}，写回时还原成幕布公式；花括号不配对的无法写回，读出时明确标出，不悄悄降级成文字
+function formulaRich(span: string): string {
+  const raw = span.match(/\bdata-raw="([^"]*)"/)?.[1] ?? "";
+  let latex = raw;
+  try { latex = decodeURIComponent(raw); } catch { /* 编码损坏时保留原值 */ }
+  const body = `{formula:${latex}}`;
+  return formulaEnd(body, 9) === body.length - 1 ? body : escapeRich(`⚠ 公式花括号不配对，无法写回，请在幕布网页修改：${latex}`);
+}
+
 /** 幕布节点 HTML -> 写入时用的格式语法，写进去什么就读回什么 */
 export function htmlToRich(html: string | undefined, docId?: string): string {
   if (!html) return "";
@@ -305,22 +335,17 @@ export function htmlToRich(html: string | undefined, docId?: string): string {
   const paragraphs = html.replace(/<\/p>\s*<p\b[^>]*>/gi, "\n");
   return joinPieces((paragraphs.match(TOP_LEVEL) ?? []).flatMap((part): Piece[] => {
     const classes = (part.match(/^<(?:a|span)\b[^>]*?\bclass="([^"]*)"/)?.[1] ?? "").split(/\s+/).filter(Boolean);
-    if (classes.includes("formula")) {
-      // 公式写成 {formula:LaTeX}，写回时还原成幕布公式；花括号不配对的无法写回，读出时明确标出，不悄悄降级成文字
-      const raw = part.match(/\bdata-raw="([^"]*)"/)?.[1] ?? "";
-      let latex = raw;
-      try { latex = decodeURIComponent(raw); } catch { /* 编码损坏时保留原值 */ }
-      const body = `{formula:${latex}}`;
-      if (formulaEnd(body, 9) === body.length - 1) return [{ marks: marksOf(classes), body }];
-      return [{ marks: marksOf(classes), body: escapeRich(`⚠ 公式花括号不配对，无法写回，请在幕布网页修改：${latex}`) }];
-    }
+    if (classes.includes("formula")) return [{ marks: marksOf(classes), body: formulaRich(part) }];
     const plain = htmlToText(part);
     if (!plain) return [];
     if (classes.includes("codespan")) {
       return [{ marks: marksOf(classes), body: plain, code: true }];
     }
-    // 标签开头的 # 不转义，写回时按幕布规则重新识别成标签
-    let text = escapeRich(plain);
+    // 标签开头的 # 不转义，写回时按幕布规则重新识别成标签；嵌在 span 里的公式同样写成 {formula:}
+    let text = part.startsWith("<span") && /^<span\b[^>]*>[\s\S]*<span\b[^>]*\bclass="[^"]*\bformula\b/.test(part)
+      ? part.replace(/^<span\b[^>]*>|<\/span>$/g, "").split(FORMULA_SPAN)
+        .map((segment, index) => index % 2 ? formulaRich(segment) : escapeRich(htmlToText(segment))).join("")
+      : escapeRich(plain);
     const tag = classes.includes("tag");
     if (tag) text = text.replace(/^\\#/, "#");
     if (part.startsWith("<a")) {
@@ -525,7 +550,8 @@ function tableCells(line: string, tableWidth?: number) {
         // 直接解析末尾竖线后的附件，网址不经过分列或单元格的实体解码。
         const suffix = row.slice(match.index + 1).trim()
           .replace(/\s+<!-- id:[\w-]+ -->$/, "").replace(/\s*\|$/, "");
-        if (suffix.startsWith("![")) {
+        // 只认幕布图片；其他写法（如含空格的本地路径）交给后面的列数检查报错
+        if (suffix.startsWith("![") && suffix.includes(IMAGE_HOST)) {
           const split = splitImages(suffix);
           if (!split.text && split.images.length && split.images.every(src => src.startsWith(IMAGE_HOST))) {
             images = split.images;
