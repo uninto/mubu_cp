@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { docToMarkdown, htmlToRich, htmlToText, IMAGE_HOST, markdownToOutline, richOutline, splitImages } from "../src/markdown.ts";
+import { docToMarkdown, htmlToRich, htmlToText, IMAGE_HOST, markdownToOutline, richOutline, singleTable, splitImages } from "../src/markdown.ts";
 import { imageSize } from "../src/images.ts";
 import { renderTable } from "../src/table.ts";
 import { renderRichText } from "../src/rich.ts";
@@ -22,10 +22,153 @@ test("图片套在链接里时挂到节点，链接文字换成图片说明", ()
 });
 
 test("链接网址和关联文字内的图片示例不能触发附件读取", () => {
-  for (const text of ["[文档](https://example.org/![图](/tmp/a.png))", "[[说明 ![图](/tmp/a.png)]]"]) {
+  for (const text of [
+    "[文档](https://example.org/![图](/tmp/a.png))", "[[说明 ![图](/tmp/a.png)]]",
+    "[文档](https://example.org/[![图](/tmp/a.png)](https://x.org))", "[[说明 [![图](/tmp/a.png)](https://x.org)]]",
+  ]) {
     assert.deepEqual(splitImages(text), { text, images: [] });
     assert.deepEqual(splitImages(text + " ![真图](/tmp/b.png)"), { text, images: ["/tmp/b.png"] });
   }
+});
+
+test("链接文字中的代码方括号不会把网址里的示例变成附件", () => {
+  for (const code of ["`[`", "`]`", "`[样例]`", "``a`[b]``", "`[链接](https://a.org)`", "`[![样例](/example.png)](https://a.org)`"]) {
+    for (const url of ["https://x.org/![图](/tmp/a.png)", "https://x.org/[![图](/tmp/a.png)](https://nested.org)"]) {
+      const text = `[说明 ${code}](${url})`;
+      assert.deepEqual(splitImages(text + " ![真图](/b.png)"), { text, images: ["/b.png"] });
+      const html = renderRichText(text, () => assert.fail("没有关联"));
+      assert.ok(html.includes(`href="${url}"`), html);
+      assert.equal(htmlToText(html), "说明 " + code);
+    }
+  }
+});
+
+test("同一链接含多张图片时按原顺序挂载，并保留链接和各图说明", () => {
+  assert.deepEqual(splitImages("[![甲](/a.png) 与 ![乙](~/b.png)](https://x.com)"), {
+    text: "[甲 与 乙](https://x.com)", images: ["/a.png", "~/b.png"],
+  });
+});
+
+test("链接内围栏首个反引号被转义时，剩余围栏仍保护方括号与网址里的示例", () => {
+  for (const width of [1, 2, 3]) {
+    const fence = "`".repeat(width);
+    const label = "说明 \\`" + fence + "a[" + fence;
+    const url = "https://x.org/![图](/example.png)";
+    const link = `[${label}](${url})`;
+    assert.deepEqual(splitImages(link + " ![真图](/real.png)"), { text: link, images: ["/real.png"] });
+    const html = renderRichText(link, () => assert.fail("没有关联"));
+    assert.ok(html.includes(`href="${url}"`), html);
+    assert.equal(htmlToText(html), label.replace("\\", ""));
+  }
+});
+
+test("链接文字中的代码方括号与真实图片能同时写入", () => {
+  for (const code of [
+    "`[`", "`]`", "`[代码]`", "``a`[b]``", "`[示例](https://code.org)`", "`![示例](/example.png)`",
+    "`](https://code.org)`", "`](/example.png) 尾部`",
+  ]) {
+    const url = "https://x.org/![网址示例](/url.png)";
+    for (const label of [`${code} ![真图](/a.png)`, `![真图](/a.png) ${code}`]) {
+      const { text, images } = splitImages(`[${label}](${url})`);
+      assert.deepEqual(images, ["/a.png"], label);
+      const html = renderRichText(text, () => assert.fail("没有关联"));
+      assert.match(html, /^<a /);
+      assert.ok(html.includes(`href="${url}"`), html);
+      assert.equal(htmlToText(html), label.replace("![真图](/a.png)", "真图"));
+    }
+  }
+});
+
+test("链接内图片说明中的方括号和反引号不截断链接或吞掉附件", () => {
+  for (const alt of ["甲[乙", "甲\\[乙", "甲\\]乙", "甲\\\\[乙", "甲`乙", "甲``乙", "甲`x`乙"]) {
+    const { text, images } = splitImages(`[![${alt}](/a.png)](https://x.org)`);
+    assert.deepEqual(images, ["/a.png"]);
+    const html = renderRichText(text, () => assert.fail("没有关联"));
+    assert.match(html, /^<a .+ href="https:\/\/x\.org">/);
+    assert.equal(htmlToText(html), alt.replace(/\\([\\[\]])/g, "$1"));
+  }
+});
+
+test("外部图片说明中的方括号不截断转换后的链接文字", () => {
+  const { text, images } = splitImages("![甲[乙](https://x.org/a.png)");
+  assert.deepEqual(images, []);
+  const html = renderRichText(text, () => assert.fail("没有关联"));
+  assert.match(html, /^<a .+ href="https:\/\/x\.org\/a\.png">/);
+  assert.equal(htmlToText(html), "甲[乙");
+});
+
+test("链接文字末尾的反引号不能和附件说明重新配对", () => {
+  const split = splitImages("[![a`b](/a.png) `](https://x.org)");
+  assert.deepEqual(split.images, ["/a.png"]);
+  const html = renderRichText(split.text, () => assert.fail("没有关联"));
+  assert.ok(html.startsWith("<a ") && html.includes('href="https://x.org"'));
+  assert.equal(htmlToText(html), "a`b `");
+});
+
+function imageScanCpuTime(input: string, expectedImages: number, expectedText?: string): number {
+  const samples = Array.from({ length: 5 }, () => {
+    const start = process.cpuUsage();
+    const result = splitImages(input);
+    const elapsed = process.cpuUsage(start);
+    assert.equal(result.images.length, expectedImages);
+    if (expectedText !== undefined) assert.equal(result.text, expectedText);
+    return elapsed.user + elapsed.system;
+  });
+  // 用预热后的 CPU 时间低值减少调度或垃圾回收造成的波动。
+  return Math.min(...samples);
+}
+
+function checkImageScanGrowth(measure: (scale: number) => number) {
+  const small = measure(1);
+  const large = measure(4);
+  assert.ok(large < small * 10, `输入扩大 4 倍，CPU 时间扩大 ${(large / small).toFixed(1)} 倍`);
+}
+
+test("大量独立图片链接中的代码示例不上传，解析耗时不随链接数平方增长", () => {
+  const item = "[![甲](/a.png) 与 `![示例](/b.png)`](https://x.org) ";
+  const begin = performance.now();
+  const { images } = splitImages(item.repeat(2000));
+  assert.deepEqual(images, Array(2000).fill("/a.png"));
+  assert.ok(performance.now() - begin < 2000, "不应为每个图片链接重新扫描全文");
+  checkImageScanGrowth(scale => imageScanCpuTime(item.repeat(1200 * scale), 1200 * scale));
+});
+
+test("未闭合的图片标记保留为文字，解析耗时不随标记数平方增长", () => {
+  checkImageScanGrowth(scale => {
+    const text = "![未闭合".repeat(1500 * scale);
+    return imageScanCpuTime(text, 0, text);
+  });
+});
+
+test("图片前的空白只移除紧邻的部分，较长空白串也只扫一次", () => {
+  checkImageScanGrowth(scale => {
+    const title = " ".repeat(3000 * scale) + "标题";
+    return imageScanCpuTime(title + " \t ![图](/a.png)", 1, title);
+  });
+});
+
+test("链接文字内的行内代码不会成为本地附件", () => {
+  const source = "[示例 `![图](/tmp/a.png)`](https://x.com)";
+  const split = splitImages(source);
+  assert.deepEqual(split.images, []);
+  const html = renderRichText(split.text, () => assert.fail("没有关联"));
+  assert.match(html, /href="https:\/\/x\.com"/);
+  assert.equal(htmlToText(html), "示例 `![图](/tmp/a.png)`");
+  assert.deepEqual(splitImages("[![真图](/b.png) 与 `![示例](/a.png)`](https://x.com)"), {
+    text: "[真图 与 `![示例\\](/a.png)`](https://x.com)", images: ["/b.png"],
+  });
+  const nested = "[示例 `[![图](/tmp/a.png)](https://x.com)`]";
+  assert.deepEqual(splitImages(nested), { text: nested, images: [] });
+});
+
+test("普通左方括号和挖空标记不影响图片链接", () => {
+  const link = "[![图](/tmp/a.png)](https://x.org)";
+  assert.deepEqual(splitImages("[=" + link + "=]"), { text: "[=[图](https://x.org)=]", images: ["/tmp/a.png"] });
+  assert.deepEqual(splitImages("[说明 " + link), { text: "[说明 [图](https://x.org)", images: ["/tmp/a.png"] });
+  const render = (source: string) => renderRichText(splitImages(source).text, () => assert.fail("没有关联"));
+  assert.equal(htmlToRich(render("[=前 " + link + " 后=]")), "[=前 [图](https://x.org) 后=]");
+  assert.equal(htmlToText(render("[说明 " + link)), "[说明 图");
+  assert.equal(htmlToText(render("[文\\[字](https://x.org)")), "文[字");
 });
 
 test("不支持的表格明确提示，其他节点仍能读取和按正文定位", () => {
@@ -52,6 +195,27 @@ test("附件网址中的单侧括号可从普通节点和表格原样写回", ()
     const md = docToMarkdown("T", [{ text, images }]);
     assert.deepEqual(richOutline(markdownToOutline(md))[0].children?.[0].images, images.map(image => IMAGE_HOST + image.uri));
   }
+});
+
+test("表格附件网址的竖线和实体原文可直接写回", () => {
+  const images = ["a|b.png", "c.png?text=&amp;&lt;&#32;", "d\\e().png"].map(uri => ({ id: uri, uri, ow: 1, oh: 1 }));
+  const sources = images.map(image => IMAGE_HOST + image.uri);
+  for (const rows of [[["表头"]], [["表头"], ["正文"]]]) {
+    for (const includeIds of [false, true]) {
+      const node = { id: "T", text: renderTable(rows), images };
+      const md = docToMarkdown("T", [node], { includeIds });
+      const [item] = richOutline(markdownToOutline(md))[0].children!;
+      assert.deepEqual(item?.table, rows);
+      assert.deepEqual(item?.images, sources);
+      const table = md.slice(md.indexOf("|")).trim();
+      assert.deepEqual(singleTable(table)?.images, sources);
+    }
+  }
+});
+
+test("表格读入兼容附件后的结束竖线", () => {
+  const url = IMAGE_HOST + "a.png";
+  assert.deepEqual(singleTable("| 表头 |\n| --- |\n| 正文 | ![图](" + url + ") | <!-- id:T -->")?.images, [url]);
 });
 
 test("表格中分属两列的反引号不能吞掉列分隔符", () => {
@@ -94,6 +258,16 @@ test("htmlToRich 把幕布格式还原成写入语法", () => {
   assert.equal(htmlToRich(MENTION), "建立关联 [[标题一]]");
   assert.equal(htmlToRich(LINK), "链接 [Shopify](https://shopify.dev/?a=1&b=2)");
   assert.equal(htmlToRich("<span>第一行<br>第二行</span>"), "第一行\n第二行");
+});
+
+test("链接经过 Markdown 往返后仍打开同一个地址", () => {
+  for (const href of [" https://example.org/a ", "https://example.org/a\tb\rc\nd", "https://example.org/a b"]) {
+    const md = htmlToRich('<a href="' + href + '">链接</a>');
+    const saved = renderRichText(md, () => assert.fail("没有关联"));
+    const address = saved.match(/\bhref="([^"]*)"/)?.[1];
+    assert.ok(address, saved);
+    assert.equal(new URL(address).href, new URL(href).href);
+  }
 });
 
 test("写入语法经 renderRichText 再 htmlToRich 能原样读回", () => {
@@ -285,7 +459,7 @@ test("跨文档关联：读出带文档 ID，写入到指定文档里找唯一�
   assert.throws(() => resolve("broken#x"), /读取失败：无权限/);
 });
 
-test("重名节点可以按 ID 定位：get_doc 带 ID 输出，target 写 id:XXXX 或照抄整行", () => {
+test("重名节点可以用 id:XXXX 或附有末尾 ID 注释的完整节点正文定位", () => {
   const nodes = [
     { id: "W1", text: "<span>第 1 周</span>", children: [{ id: "R1", text: "<span>复习</span>", note: "<span>周末</span>" }] },
     { id: "W2", text: "<span>第 2 周</span>", children: [{ id: "R2", text: "<span>复习</span>", taskStatus: 1 }] },

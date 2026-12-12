@@ -35,6 +35,12 @@ test("非法日期与不匹配的提醒类型报错", () => {
   assert.throws(() => taskDate({ remind: "before_5_min" }), /必须和 \{due/);
 });
 
+test("日期留空或时间戳恰好等于幕布的未设置值时不能静默清掉日期或提醒", () => {
+  assert.throws(() => taskDate(parseRichPrefix("{due: } 周报")), /日期格式/);
+  assert.throws(() => taskDate({ due: "1970-01-01 08:00" }), /截止时间/);
+  assert.throws(() => taskDate({ due: "1970-01-01 08:05", remind: "before_5_min" }), /提醒时间/);
+});
+
 test("四位年份原样保存，包括 100 年以前的闰日", () => {
   const date = new Date(taskDate({ due: "0004-02-29" })!.deadline * 1000);
   assert.deepEqual([date.getFullYear(), date.getMonth(), date.getDate()], [4, 1, 29]);

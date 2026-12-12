@@ -19,73 +19,105 @@ export interface OutlineItem {
 /** 幕布图片的 CDN，节点 images[].uri 接在后面 */
 export const IMAGE_HOST = "https://document-image.imubu.com/";
 
-const IMAGE = /([ \t]*)!\[((?:\\.|[^\]\\])*)\]\(/g;
+const IMAGE_LABEL = /^!\[((?:\\.|[^\]\\])*)\]\(/;
 const isLocalImage = (src: string) => /^(?:\/(?!\/)|~\/)/.test(src);
+// 图片说明是字面文字，复制到外链时不能让反引号与原图片里的反引号配对。
+const escapeLinkLabel = (label: string) => label.replace(/\\.|[`\[\]]/g, token => token.length === 1 ? "\\" + token : token);
 
-const LINKED_IMAGE = /(?<!!)\[((?:\\.|[^\\[\]])*)!\[((?:\\.|[^\\\]])*)\]\(/g;
-const LABEL_REST = /((?:\\.|[^\\[\]])*)\]\(/y;
-
-// 图片套在链接里（[![说明](路径)](网址)）时，链接文字换成图片说明，图片移到链接后面按普通图片处理。
-function unwrapLinkedImages(value: string): string {
-  const codeSpans = inlineCodeSpans(value);
-  let out = "";
-  let offset = 0;
-  for (const match of value.matchAll(LINKED_IMAGE)) {
-    const start = match.index;
-    if (start < offset || codeSpans.some(code => code.start <= start && start < code.end)) continue;
-    let slashes = 0;
-    while (value[start - 1 - slashes] === "\\") slashes++;
-    if (slashes % 2) continue;
-    const [syntax, before, alt] = match;
-    const src = inlineLinkDestination(value, start + syntax.length);
-    if (!src) continue;
-    LABEL_REST.lastIndex = src.end;
-    const rest = LABEL_REST.exec(value);
-    const href = rest && inlineLinkDestination(value, LABEL_REST.lastIndex);
-    if (!href) continue;
-    const label = before + alt + rest[1];
-    out += `${value.slice(offset, start)}[${label.trim() ? label : "图片"}](${href.href}) ![${alt}](${src.href})`;
-    offset = href.end;
-  }
-  return out + value.slice(offset);
+// 调用处按源文位置递增查询，只处理最外层的标记，跳过网址、关联和代码中的示例。
+function inlineRangeCursor(value: string) {
+  const links: { start: number; end: number }[] = [];
+  const codes = inlineCodeSpans(value, links);
+  let link = 0;
+  let code = 0;
+  return (position: number) => {
+    while (link < links.length && links[link].end <= position) link++;
+    while (code < codes.length && codes[code].end <= position) code++;
+    if (codes[code]?.start <= position) return codes[code];
+    if (links[link]?.start <= position) return links[link];
+  };
 }
 
-/** 拆出节点附件；网页图片转链接，描述里的本地图片保留说明和路径 */
-export function splitImages(input: string, attach = true): { text: string; images: string[] } {
+interface InlineImage {
+  start: number;
+  end: number;
+  alt: string;
+  href: string;
+}
+
+/** 只扫描原文，避免链接文字与移出的图片说明中的反引号重新配对。 */
+export function splitImages(value: string, attach = true): { text: string; images: string[] } {
   const images: string[] = [];
-  if (!input.includes("![")) return { text: input, images };
-  const value = input.includes("[![") || /\[[^\]]*!\[/.test(input) ? unwrapLinkedImages(input) : input;
-  const links: { start: number; end: number }[] = [];
-  const codeSpans = inlineCodeSpans(value, links);
-  let linkIndex = 0;
-  let codeIndex = 0;
-  let offset = 0;
+  if (!value.includes("![")) return { text: value, images };
+  const rangeAt = inlineRangeCursor(value);
+  const marker = /\\[!-/:-@[-\x60{-~]|!?\[|\]/g;
+  const pending: InlineImage[] = [];
+  let labelStart: number | undefined;
   let text = "";
-  for (const match of value.matchAll(IMAGE)) {
-    if (match.index < offset) continue;
-    const [syntax, space, alt] = match;
-    const bang = match.index + space.length;
-    while (linkIndex < links.length && links[linkIndex].end <= bang) linkIndex++;
-    if (links[linkIndex]?.start < bang) continue;
-    while (codeIndex < codeSpans.length && codeSpans[codeIndex].end <= bang) codeIndex++;
-    const code = codeSpans[codeIndex];
-    if (code && code.start <= bang) continue;
-    let start = bang;
-    while (start > 0 && value[start - 1] === "\\") start--;
-    if ((bang - start) % 2 === 1) continue;
-    const destination = inlineLinkDestination(value, match.index + syntax.length);
-    if (!destination) continue;
-    const { href, end } = destination;
-    text += value.slice(offset, match.index);
+  let offset = 0;
+
+  function emit({ start, end, alt, href }: InlineImage, linked: boolean) {
+    let space = " ";
+    if (!linked) {
+      let left = start;
+      while (left > offset && (value[left - 1] === " " || value[left - 1] === "\t")) left--;
+      space = value.slice(left, start);
+      text += value.slice(offset, left);
+      offset = end;
+    }
     if (attach && (isLocalImage(href) || href.startsWith(IMAGE_HOST))) {
       images.push(unescapeMarkdown(href));
     } else if (!attach && isLocalImage(href)) {
       text += space + escapeRich(unescapeMarkdown(alt || "图片")) + "（" + escapeRich(unescapeMarkdown(href)) + "）";
     } else {
-      text += space + "[" + (alt || "图片") + "](" + href + ")";
+      text += space + "[" + (escapeLinkLabel(alt) || "图片") + "](" + href + ")";
     }
-    offset = end;
   }
+
+  // 只有见到有效的外链结尾，才把说明拼成链接文字。未闭合的标签按普通图片处理。
+  function finishLabel(close?: number) {
+    const link = pending.length && close !== undefined && value[close + 1] === "("
+      ? inlineLinkDestination(value, close + 2) : undefined;
+    if (link && labelStart !== undefined) {
+      let cursor = labelStart + 1;
+      let label = "";
+      for (const image of pending) {
+        label += value.slice(cursor, image.start) + escapeLinkLabel(image.alt);
+        cursor = image.end;
+      }
+      label += value.slice(cursor, close);
+      label = label.replace(/\\.|]/g, part => part === "]" ? "\\]" : part);
+      text += `${value.slice(offset, labelStart)}[${label.trim() ? label : "图片"}](${link.href})`;
+      offset = marker.lastIndex = link.end;
+    }
+    for (const image of pending) emit(image, !!link);
+    pending.length = 0;
+    labelStart = undefined;
+  }
+
+  for (let match; (match = marker.exec(value));) {
+    const { 0: token, index: start } = match;
+    const range = rangeAt(start);
+    if (range) {
+      marker.lastIndex = range.end;
+      if ("text" in range) continue;
+      if (token !== "![") {
+        finishLabel();
+        continue;
+      }
+      const label = value.slice(start, range.end).match(IMAGE_LABEL);
+      if (!label) continue;
+      const image = { start, end: range.end, alt: label[1], href: value.slice(start + label[0].length, range.end - 1) };
+      if (labelStart === undefined) emit(image, false);
+      else pending.push(image);
+    } else if (token === "[") {
+      finishLabel();
+      labelStart = start;
+    } else if (token === "]") {
+      finishLabel(start);
+    }
+  }
+  finishLabel();
   return { text: text + value.slice(offset), images };
 }
 
@@ -221,7 +253,7 @@ const escapeRich = (value: string) => value.replace(/[\\`*~=[{<#]/g, "\\$&");
 type Piece = { marks: [string, string][]; body: string; code?: true; tag?: boolean } | string;
 
 function markdownUrl(href: string): string {
-  // 链接写法里网址不能含空白，编码后打开的是同一地址
+  // 链接写法不能直接包含空白。
   href = href.replace(/\s/g, encodeURIComponent);
   const destination = inlineLinkDestination(href + ")", 0);
   return href.includes("\\") || destination?.end !== href.length + 1 ? href.replace(/[\\()]/g, "\\$&") : href;
@@ -249,7 +281,9 @@ export function htmlToRich(html: string | undefined, docId?: string): string {
     const tag = classes.includes("tag");
     if (tag) text = text.replace(/^\\#/, "#");
     if (part.startsWith("<a")) {
-      const href = htmlToText(part.match(/\bhref="([^"]*)"/)?.[1] ?? "");
+      // 浏览器会忽略地址两端的 ASCII 空白和控制字符，以及内部的换行、制表符。
+      const href = htmlToText(part.match(/\bhref="([^"]*)"/)?.[1] ?? "")
+        .replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, "").replace(/[\t\r\n]/g, "");
       if (!href) return [text];
       const url = markdownUrl(href);
       return [{ marks: marksOf(classes), body: `[${text.replaceAll("]", "\\]")}](${url})` }];
@@ -319,7 +353,7 @@ function joinPieces(pieces: Piece[]): string {
 interface MarkdownOptions {
   /** 用来区分跨文档关联；不传时所有关联都按 [[文字]] 输出 */
   docId?: string;
-  /** 每个节点行尾附 <!-- id:XXXX -->，供修改、删除时按 ID 定位 */
+  /** 在完整节点正文末尾附 <!-- id:XXXX -->，按 ID 定位可复制整段正文，多行或表格需全部复制，不含描述和子节点。 */
   includeIds?: boolean;
 }
 
@@ -426,11 +460,12 @@ function tableMarkdown(rows: string[][]): string {
   return lines.join("\n");
 }
 
-function tableCells(line: string): string[] | undefined {
+function tableCells(line: string, tableWidth?: number) {
   if (!line.includes("|")) return undefined;
   const row = line.trim().replace(/(\|)\s+<!-- id:[\w-]+ -->$/, "$1");
   if (BLOCK_PREFIX.test(row)) return undefined;
   const cells: string[] = [];
+  let images: string[] = [];
   let start = 0;
   let cell = "";
   const spans = row.includes("`") ? inlineCodeSpans(row) : [];
@@ -441,6 +476,18 @@ function tableCells(line: string): string[] | undefined {
       if (spans[code]?.start <= match.index) continue;
       cells.push((cell + row.slice(start, match.index)).trim());
       cell = "";
+      if (tableWidth !== undefined && cells.length === tableWidth + 1 && row.startsWith("|")) {
+        // 直接解析末尾竖线后的附件，网址不经过分列或单元格的实体解码。
+        const suffix = row.slice(match.index + 1).trim()
+          .replace(/\s+<!-- id:[\w-]+ -->$/, "").replace(/\s*\|$/, "");
+        if (suffix.startsWith("![")) {
+          const split = splitImages(suffix);
+          if (!split.text && split.images.length && split.images.every(src => src.startsWith(IMAGE_HOST))) {
+            images = split.images;
+            break;
+          }
+        }
+      }
     } else if (match[1] === "|" || match[1] === "\\" || match[1] === "`") {
       cell += row.slice(start, match.index) + match[1];
     } else {
@@ -449,14 +496,15 @@ function tableCells(line: string): string[] | undefined {
     start = match.index + match[0].length;
   }
   if (!cells.length) return undefined;
-  cells.push((cell + row.slice(start)).trim());
+  if (!images.length) cells.push((cell + row.slice(start)).trim());
   if (row.startsWith("|")) cells.shift();
-  if (row.endsWith("|") && cells.at(-1) === "") cells.pop();
-  return cells.map(value => value.replace(/<br\s*\/?>/gi, "\n").replaceAll("&lt;", "<")
+  if (!images.length && row.endsWith("|") && cells.at(-1) === "") cells.pop();
+  const values = cells.map(value => value.replace(/<br\s*\/?>/gi, "\n").replaceAll("&lt;", "<")
     .replace(/&#(\d+);/g, (entity, code) => {
       const space = String.fromCharCode(Number(code));
       return Number(code) <= 65535 && /\s/.test(space) ? space : entity;
     }).replaceAll("&amp;", "&"));
+  return { cells: values, images };
 }
 
 function indentationWidth(whitespace: string): number {
@@ -473,7 +521,7 @@ function parseTable(lines: string[], index: number, indent: number) {
   if (!first.includes("|") || !lines[index + 2]?.includes("|")) return;
   const body = parseRichPrefix(first).text;
   const header = body.startsWith("|") ? body : first;
-  const headers = tableCells(header);
+  const headers = tableCells(header)?.cells;
   if (!headers?.length) return;
   const width = headers.length;
   const table = [headers];
@@ -481,17 +529,10 @@ function parseTable(lines: string[], index: number, indent: number) {
   while (index + 2 < lines.length) {
     const line = lines[index + 2];
     if (indentationWidth(line.match(/^[ \t]*/)![0]) < indent) break;
-    const cells = tableCells(line);
-    if (!cells) break;
-    // 仅解析末尾竖线之外的附件，单元格内的图片语法永远是纯文本。
-    if (cells.length === width + 1 && line.trimStart().startsWith("|")) {
-      const suffix = cells.at(-1)!.replace(/\s+<!-- id:[\w-]+ -->$/, "");
-      const split = splitImages(suffix);
-      if (!split.text && split.images.length && split.images.every(src => src.startsWith(IMAGE_HOST))) {
-        images = split.images;
-        cells.pop();
-      }
-    }
+    const row = tableCells(line, width);
+    if (!row) break;
+    const { cells } = row;
+    images = row.images;
     if (index === start) {
       if (cells.length !== width || !cells.every(cell => /^:?-+:?$/.test(cell))) return;
     } else {

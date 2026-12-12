@@ -7,6 +7,7 @@ import {
   apiPost,
   appendOutlineNodes,
   collaborationMemberId,
+  COPY_TARGET,
   deleteNode,
   ensureDeletable,
   ensureDoc,
@@ -22,6 +23,7 @@ import {
   type ListResult,
   type SearchEntry,
   type SearchResult,
+  type WriteResult,
   UnconfirmedWrite,
 } from "./mubu-client.ts";
 
@@ -35,17 +37,25 @@ const ADDITIVE = { destructiveHint: false };
 const entryLine = (icon: string, entry: ListEntry) => `${icon} ${entry.id} | ${entry.name || "（无标题）"} | ${formatDate(entry.updateTime)}`;
 const text = (value: string) => ({ content: [{ type: "text" as const, text: value }] });
 
+function writeMessage(status: string, { version, changedIds }: WriteResult) {
+  const warning = changedIds?.length
+    ? `。回读时发现其他节点（${changedIds.join("、")}）正文有变化，来源未知，请核对文档，勿重复提交`
+    : "";
+  return text(`${status}，最新版本: ${version ?? "未知"}${warning}`);
+}
+
 const docId = z.string().describe("文档 ID");
 const parentFolderId = z.string().optional().describe("父文件夹 ID，默认根目录 0");
-const TARGET = "目标节点：照抄 mubu_get_doc 中该节点的完整文字（纯文字也可），须在文档内唯一；重名时写 id:XXXX（mubu_get_doc 开 include_ids 可得）";
+const TARGET = `用 mubu_get_doc 读取后，复制唯一的完整节点文字（纯文字也可）。重名时开 include_ids 后用 id:XXXX。若 ID 与正文冲突，${COPY_TARGET}。无法核对原表时请在幕布网页操作`;
 const CONTENT_FORMAT = "text（默认，原样写成一个节点）或 markdown（多级大纲与幕布格式，语法见服务器说明）";
 
 /** 服务器说明：使用流程与格式语法只写这一处，工具描述保持简短。语法实现见 rich.ts、markdown.ts */
 export const INSTRUCTIONS = `幕布（mubu.com）大纲笔记。文档和文件夹 ID 从 mubu_list_docs、mubu_search、mubu_recent 获得，根目录 ID 为 0。
-改节点：先 mubu_get_doc 读取，再照抄节点文字作 target；同名节点开 include_ids 后用 id:XXXX。写入后都会回读确认，提示“未确认”时先读文档核对，不要直接重试。
+改节点时用 target 指定目标。${TARGET}。写入后会核对版本和大纲。若目标状态已达成或部分新增节点已存在，勿重复提交。提示“未确认”或其他节点正文有变化时，请先读文档核对。
 
 格式语法（content_format=markdown 时写入；mubu_get_doc 按同一语法读出，可原样写回）：
-- 结构：缩进列表即父子节点；节点下一行缩进写“> 文字”作描述；代码块写成带换行的纯文本节点（去掉围栏和语言标记，保留换行和缩进，不解析格式），可用来写多行段落；Markdown 表格写成幕布原生表格，单元格为纯文本，| 和 \` 前加 \\，开头标记写在表头首个 | 前。
+- 结构：缩进列表即父子节点，节点下一行缩进写“> 文字”作描述。代码块写成带换行的纯文本节点（去掉围栏和语言标记，保留换行和缩进，不解析格式），可用来写多行段落。
+- 表格：Markdown 表格写成幕布原生表格，单元格为纯文本，| 和 \` 前加 \\，开头标记写在表头首个 | 前。单元格内的 <br> 可由 MCP 读回，但幕布网页版会把两行连在一起。需要分行显示时请拆成多行表格。
 - 行内：**粗** *斜* ***粗斜*** ~~删除~~ \`代码\` [=挖空=] <u>下划线</u> ==高亮== {red|yellow|green|blue|purple}字色{/同色} {bg-red|grey|olive|blue|pink|cyan}背景{/bg-同色}，可嵌套，如 **[[节点]]**。
 - 链接与关联：[文字](https://…)；[[本文档节点文字]]、[[文档ID#节点文字]]，目标文字须完全相同且唯一。
 - 标签：#标签，# 前须是开头、空白、标点或汉字，到空白或标点为止（C# 不算）。
@@ -90,7 +100,7 @@ export function registerTools(server: McpServer): void {
     inputSchema: z.object({
       doc_id: docId,
       include_directory: z.boolean().optional().describe("附上所在目录路径"),
-      include_ids: z.boolean().optional().describe("行尾附 <!-- id:XXXX -->，定位同名节点时用"),
+      include_ids: z.boolean().optional().describe("每个节点正文末尾附 <!-- id:XXXX -->，定位同名节点时用"),
       offset: z.number().int().optional().describe("分页起点，取上一页末尾提示的值"),
     }),
   }, async ({ doc_id, include_directory, include_ids, offset = 0 }) => {
@@ -149,7 +159,7 @@ export function registerTools(server: McpServer): void {
       const hits = result.total ?? result.hits;
       const path = result.paths?.map((part: { name?: string }) => part.name).filter(Boolean).join(" / ");
       return [`${result.type === "folder" ? "📁" : "📄"} ${result.id}`, result.name, hits && `命中${hits}`,
-        searchExcerpt(result, terms), path && `目录：${path}`].filter(Boolean).join(" | ");
+        searchExcerpt(result, keywords), path && `目录：${path}`].filter(Boolean).join(" | ");
     });
     if (ranked.length > SEARCH_LIMIT) lines.push(`…另有 ${ranked.length - SEARCH_LIMIT} 条未显示，请换更具体的关键词`);
     return text(lines.join("\n") || "无结果（新建或改名后几秒内可能搜不到，可稍后重试或用 mubu_list_docs 查看）");
@@ -186,16 +196,18 @@ export function registerTools(server: McpServer): void {
     const data = await apiPost<CreatedEntry | null>("/v3/api/list/create_doc", { folderId: folder_id || "0", name });
     const id = data?.doc?.id || data?.id;
     if (!id) throw new Error("幕布未返回新文档 ID，无法确认创建结果");
+    const created = `文档已创建，ID: ${id}`;
     if (memberId) {
       try {
-        await appendOutlineNodes(id, outline, memberId, validated?.images, validated?.docs);
+        const result = await appendOutlineNodes(id, outline, memberId, validated?.images, validated?.docs);
+        if (result.changedIds) return writeMessage(created, result);
       } catch (error) {
         // 写入请求发出前失败就是没写；发出后回读不到结果才是未确认
         const state = error instanceof UnconfirmedWrite ? "写入未确认" : "未写入";
-        throw new Error(`文档已创建，ID: ${id}；初始正文${state}：${(error as Error).message}`);
+        throw new Error(`${created}；初始正文${state}：${(error as Error).message}`);
       }
     }
-    return text(`文档已创建，ID: ${id}`);
+    return text(created);
   });
 
   server.registerTool("mubu_create_folder", {
@@ -283,8 +295,7 @@ export function registerTools(server: McpServer): void {
     const outline: OutlineItem[] = content_format === "markdown" ? richOutline(markdownToOutline(body)) : [{ text: body, note }];
     if (!outline.length) throw new Error("Markdown 内容为空，没有可追加的节点");
     const memberId = await collaborationMemberId();
-    const version = await appendOutlineNodes(doc_id, outline, memberId);
-    return text(`已写入，最新版本: ${version ?? "未知"}`);
+    return writeMessage("已写入", await appendOutlineNodes(doc_id, outline, memberId));
   });
 
   server.registerTool("mubu_update_node", {
@@ -297,8 +308,7 @@ export function registerTools(server: McpServer): void {
       note: z.string().optional().describe("新描述，支持行内格式；不传保留，空字符串清空"),
     }),
   }, async ({ doc_id, target, text: body, note }) => {
-    const version = await updateNode(doc_id, target, body, note, await collaborationMemberId());
-    return text(`已修改，最新版本: ${version ?? "未知"}`);
+    return writeMessage("已修改", await updateNode(doc_id, target, body, note, await collaborationMemberId()));
   });
 
   server.registerTool("mubu_delete_node", {
@@ -309,8 +319,8 @@ export function registerTools(server: McpServer): void {
       target: z.string().describe(TARGET),
     }),
   }, async ({ doc_id, target }) => {
-    const { version, removed } = await deleteNode(doc_id, target, await collaborationMemberId());
-    return text(`已删除 ${removed} 个节点（含子节点），最新版本: ${version ?? "未知"}`);
+    const result = await deleteNode(doc_id, target, await collaborationMemberId());
+    return writeMessage(`已删除 ${result.removed} 个节点（含子节点）`, result);
   });
 
   server.registerTool("mubu_batch_delete", {

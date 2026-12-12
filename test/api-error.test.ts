@@ -95,6 +95,16 @@ test("加密文档（实测 code=2003 Password Empty!）提示文档已加密", 
   }
 });
 
+test("网关返回 5xx 时仍保留幕布的明确加密错误和状态码", async t => {
+  process.env.MUBU_JWT_TOKEN = "offline";
+  for (const status of [500, 503]) {
+    t.mock.method(globalThis, "fetch", async () => Response.json({ code: 2003, msg: "Password Empty!" }, {
+      status, headers: { "Retry-After": "0" },
+    }));
+    await assert.rejects(readDocument("D"), { code: 2003, message: new RegExp(`HTTP ${status}.*文档已加密`) });
+  }
+});
+
 test("批量删除预检超时逐项标注对象 ID", async () => {
   const { restore } = stubRoutes(() => { throw new Error("请求超时"); });
   try {

@@ -33,25 +33,39 @@ const escapeAttr = (value: string) => escapeHtml(value).replaceAll('"', "&quot;"
 const plain = (value: string) => escapeHtml(value).replace(/\r\n?/g, "\n");
 const span = (cls: string, value: string) => `<span${cls ? ` class="${cls}"` : ""}>${plain(value)}</span>`;
 
+interface BacktickRun {
+  index: number;
+  start: number;
+  length: number;
+  close?: number;
+}
+
+// 行内代码和链接标签共用配对索引。首个反引号被转义时，按短一位的围栏查找。
+function backtickRuns(source: string): BacktickRun[] {
+  const runs: BacktickRun[] = [];
+  for (const { 0: ticks, index } of source.matchAll(/`+/g)) {
+    let slash = index - 1;
+    while (source[slash] === "\\") slash--;
+    const skip = (index - slash - 1) % 2;
+    runs.push({ index, start: index + skip, length: ticks.length - skip });
+  }
+  const nextByLength = new Map<number, number>();
+  for (let index = runs.length - 1; index >= 0; index--) {
+    const run = runs[index];
+    run.close = nextByLength.get(run.length);
+    // 代码内部的反斜杠不转义结束围栏，作为结束符时按原长度配对。
+    nextByLength.set(run.start - run.index + run.length, index);
+  }
+  return runs;
+}
+
 /** 按源文顺序解析代码，同时可收集代码外的链接、图片和关联范围。 */
 export function inlineCodeSpans(source: string, protectedRanges?: { start: number; end: number }[]): { start: number; end: number; text: string }[] {
-  const runs = [...source.matchAll(/`+/g)];
+  const runs = source.includes("](") && source.includes("`") ? bracketIndex(source).runs : backtickRuns(source);
   if (runs.length < 2 && !protectedRanges) return [];
-  const nextByLength = new Map<number, number>();
-  const closing: { same?: number; shorter?: number }[] = [];
-  for (let index = runs.length - 1; index >= 0; index--) {
-    const length = runs[index][0].length;
-    closing[index] = { same: nextByLength.get(length), shorter: nextByLength.get(length - 1) };
-    nextByLength.set(length, index);
-  }
   const spans: { start: number; end: number; text: string }[] = [];
   const linkStart = /\\[!-/:-@[-`{-~]|!?\[/g;
   let nextMarker = source.includes("](") || source.includes("]]") ? linkStart.exec(source) : null;
-  const labelBoundary = /\\[\s\S]|(\])/g;
-  const mentionBoundary = /\\[\s\S]|(\]\])/g;
-  let labelEnd = -1;
-  let mentionEnd = -1;
-  let destinationEnd = 0;
   let linkEnd = 0;
   for (let index = 0; index < runs.length || protectedRanges && nextMarker; index++) {
     const opening = runs[index];
@@ -60,19 +74,10 @@ export function inlineCodeSpans(source: string, protectedRanges?: { start: numbe
     while (nextMarker && (!opening || nextMarker.index < opening.index)) {
       const { 0: mark, index: start } = nextMarker;
       const escapedImage = mark === "\\!" && source[linkStart.lastIndex] === "[";
-      let end = 0;
-      if (mark === "[" && source[start + 1] === "[") {
-        const labelStart = start + 2;
-        if (labelStart > mentionEnd) mentionEnd = nextBoundary(mentionBoundary, source, labelStart);
-        if (mentionEnd > labelStart && mentionEnd < source.length) end = mentionEnd + 2;
-      }
+      let end = mark === "[" ? readMention(source, start)?.end : undefined;
       if (!end && (escapedImage || mark === "[" || mark === "![")) {
         const bracket = escapedImage ? linkStart.lastIndex : linkStart.lastIndex - 1;
-        if (bracket >= labelEnd) {
-          labelEnd = nextBoundary(labelBoundary, source, bracket + 1);
-          destinationEnd = source[labelEnd + 1] === "(" ? inlineLinkDestination(source, labelEnd + 2)?.end ?? 0 : 0;
-        }
-        if (destinationEnd && (mark !== "[" || validLinkLabel(source, bracket + 1, labelEnd))) end = destinationEnd;
+        end = readInlineLink(source, bracket, mark !== "[")?.end;
       }
       if (end) {
         protectedRanges?.push({ start, end });
@@ -83,15 +88,7 @@ export function inlineCodeSpans(source: string, protectedRanges?: { start: numbe
     }
     if (!opening) break;
     if (opening.index < linkEnd) continue;
-    let start = opening.index;
-    let length = opening[0].length;
-    let slash = start - 1;
-    while (source[slash] === "\\") slash--;
-    if ((start - slash - 1) % 2) {
-      start++;
-      length--;
-    }
-    const close = start === opening.index ? closing[index].same : closing[index].shorter;
+    const { start, length, close } = opening;
     if (close === undefined) continue;
     const end = runs[close].index + length;
     let text = source.slice(start + length, runs[close].index);
@@ -104,13 +101,6 @@ export function inlineCodeSpans(source: string, protectedRanges?: { start: numbe
     }
   }
   return spans;
-}
-
-function nextBoundary(pattern: RegExp, source: string, start: number): number {
-  pattern.lastIndex = start;
-  let match;
-  do { match = pattern.exec(source); } while (match && !match[1]);
-  return match?.index ?? source.length;
 }
 
 // 一次算出整段文字里每个左括号对应的右括号和下一个空白的位置，免得每个链接都从头扫到串尾
@@ -153,20 +143,49 @@ export function inlineLinkDestination(source: string, start: number): { end: num
   }
 }
 
-// 一次算出每个位置之后第一个未转义的 ]，以及后面紧跟 ] 的那个，免得每个未闭合的 [ 都扫到串尾
-let bracketCache: { source: string; close: Int32Array; double: Int32Array } | undefined;
+// 链接、关联和图片扫描共享未转义的方括号位置，免得每个未闭合的 [ 都扫到串尾。
+let bracketCache: { source: string; runs: BacktickRun[]; open: Int32Array; close: Int32Array; literalClose: Int32Array; double: Int32Array } | undefined;
 function bracketIndex(source: string) {
   if (bracketCache?.source === source) return bracketCache;
   const escaped = new Uint8Array(source.length);
   for (let index = 0; index < source.length - 1; index++) if (source[index] === "\\") escaped[++index] = 1;
+  const open = new Int32Array(source.length + 1).fill(source.length);
   const close = new Int32Array(source.length + 1).fill(-1);
+  const literalClose = new Int32Array(source.length + 1).fill(-1);
   const double = new Int32Array(source.length + 1).fill(-1);
+  const runs = backtickRuns(source);
+  let runIndex = runs.length - 1;
+  const labelEnd = runs.length >= 2 ? new Int32Array(source.length + 1).fill(-1) : undefined;
   for (let index = source.length - 1; index >= 0; index--) {
     const closing = source[index] === "]" && !escaped[index];
+    // ![ 开始图片，也会阻止外层文字链接把图片的 ] 当作自己的结束符。
+    const opening = source[index] === "[" && !escaped[index] && (source[index - 1] === "!" || source[index + 1] !== "]");
+    open[index] = opening ? index : open[index + 1];
     close[index] = closing ? index : close[index + 1];
+    literalClose[index] = closing ? index : literalClose[index + 1];
     double[index] = closing && source[index + 1] === "]" ? index : double[index + 1];
+    if (labelEnd) {
+      // 在标签中跳过完整的图片。后面如有配对的 ](，它可以证明前面的 ]( 只是代码的一部分。
+      const imageClose = !escaped[index] && source[index] === "!" && source[index + 1] === "[" ? literalClose[index + 2] : -1;
+      const image = imageClose >= 0 && source[imageClose + 1] === "(" ? inlineLinkDestination(source, imageClose + 2) : undefined;
+      labelEnd[index] = image ? labelEnd[image.end] : closing ? index : opening ? -1 : labelEnd[index + 1];
+    }
+    // 跳过链接文字里的代码，同时保留在链接末尾出现的未闭合反引号。
+    if (runs[runIndex]?.index === index) {
+      const { close: closingRun, length } = runs[runIndex--];
+      if (closingRun === undefined) continue;
+      const end = runs[closingRun].index + length;
+      const beforeCodeEnd = close[index];
+      const earlyLink = beforeCodeEnd >= 0 && beforeCodeEnd < end && open[index] > beforeCodeEnd
+        && source[beforeCodeEnd + 1] === "(";
+      const afterCode = labelEnd?.[end] ?? -1;
+      if (earlyLink && !(afterCode >= 0 && source[afterCode + 1] === "(" && inlineLinkDestination(source, afterCode + 2))) continue;
+      open[index] = open[end];
+      close[index] = close[end];
+      if (labelEnd) labelEnd[index] = afterCode;
+    }
   }
-  return bracketCache = { source, close, double };
+  return bracketCache = { source, runs, open, close, literalClose, double };
 }
 
 /** [[ 开头的关联：返回关联文字和结束位置；文字不能为空，到第一个未转义的 ]] 为止 */
@@ -187,12 +206,14 @@ function validLinkLabel(source: string, start: number, end: number): boolean {
 
 function readInlineLink(source: string, start: number, image: boolean) {
   if (source[start] !== "[") return;
-  const close = bracketIndex(source).close[start + 1] ?? -1;
+  const brackets = bracketIndex(source);
+  // 图片说明是字面文字，反引号不能跨过第一个未转义的 ]。
+  const close = (image ? brackets.literalClose : brackets.close)[start + 1] ?? -1;
   if (close < 0 || source[close + 1] !== "(") return;
-  const label = source.slice(start + 1, close);
-  if (!image && !validLinkLabel(source, start + 1, close)) return;
+  // 普通左方括号和挖空的 [= 不能抢占后续链接的 ](，图片说明由拆图逻辑处理。
+  if (!image && (brackets.open[start + 1] < close || !validLinkLabel(source, start + 1, close))) return;
   const destination = inlineLinkDestination(source, close + 2);
-  if (destination) return { ...destination, label };
+  if (destination) return { ...destination, label: source.slice(start + 1, close) };
 }
 
 // 标签规则照抄幕布网页前端（tb 正则）：# 前是开头、分隔符或汉字，标签到分隔符或结尾为止
@@ -202,7 +223,7 @@ const TAG_LEFT_SEP = TAG_SEP + "\\u4e00-\\u9fa5";
 const TAG = new RegExp(`(^|[${TAG_LEFT_SEP}])(#[^#${TAG_SEP}]+?)(?=$|[${TAG_SEP}])`, "g");
 const ESCAPED_HASH = String.fromCharCode(0xe000 + "#".charCodeAt(0));
 const TAG_BOUNDARY = "\u200b\u200b";
-/** 读出时隔开文字末尾的“!”和紧随的链接，免得写回时被当成图片；写入时移除 */
+/** 隔开文字末尾的“!”和紧随的链接、关联或挖空，只在写回这些格式时移除 */
 export const LINK_AFTER_BANG = TAG_BOUNDARY;
 const tagLeft = new RegExp(`[${TAG_LEFT_SEP}]`);
 const tagRight = new RegExp(`[${TAG_SEP}]`);
@@ -267,7 +288,7 @@ const DATE_REMINDS: Record<string, number> = {
 
 /** {due:YYYY-MM-DD[ HH:MM]} {remind:类型} -> 幕布字段，按 MCP 进程所在时区解释；没写 {due} 返回 undefined */
 export function taskDate({ due, remind }: Pick<RichPrefix, "due" | "remind">): TaskDate | undefined {
-  if (!due) {
+  if (due === undefined) {
     if (remind) throw new Error(`{remind:${remind}} 必须和 {due:日期} 一起写`);
     return undefined;
   }
@@ -280,6 +301,8 @@ export function taskDate({ due, remind }: Pick<RichPrefix, "due" | "remind">): T
     throw new Error(`日期不存在：${due}`);
   }
   const timed = parts[4] !== undefined;
+  const deadline = date.getTime() / 1000;
+  if (deadline === 0) throw new Error("截止时间对应时间戳 0，幕布会将其视为未设置");
   let remindAt = 0;
   if (remind) {
     const table = timed ? TIME_REMINDS : DATE_REMINDS;
@@ -294,8 +317,9 @@ export function taskDate({ due, remind }: Pick<RichPrefix, "due" | "remind">): T
       at.setHours(9);
     }
     remindAt = at.getTime() / 1000;
+    if (remindAt === 0) throw new Error("提醒时间对应时间戳 0，幕布会将其视为未设置");
   }
-  return { deadline: date.getTime() / 1000, remindAt, deadlineType: timed ? "datetime" : "date", remindType: remind ?? "" };
+  return { deadline, remindAt, deadlineType: timed ? "datetime" : "date", remindType: remind ?? "" };
 }
 
 type InlineAtom = { code: string } | { literal: string } | { mention: string } | { label: string; href: string };
@@ -402,7 +426,6 @@ const INLINE = new RegExp([
 ].join("|"), "gs");
 
 export function renderRichText(raw: string, resolveMention: (label: string) => MentionTarget): string {
-  raw = raw.replaceAll("!" + LINK_AFTER_BANG + "[", "![");
   if (!/[\\[`*~=<{#\x00\x01-]/.test(raw)) return span("", raw);
   const atoms: InlineAtom[] = [];
   return renderInline(pairEmphasis(protectInline(raw, atoms)), [], atoms, resolveMention) || "<span></span>";
@@ -415,10 +438,15 @@ function renderInline(source: string, classes: string[], atoms: InlineAtom[], re
   let html = "";
   let last = 0;
   for (const match of source.matchAll(INLINE)) {
-    if (match.index > last) html += wrap(source.slice(last, match.index));
-    last = match.index + match[0].length;
     const groups = match.groups!;
-    if (groups.atom !== undefined) html += renderAtom(atoms[Number(groups.atom)], classes, resolveMention);
+    const atom = groups.atom === undefined ? undefined : atoms[Number(groups.atom)];
+    if (match.index > last) {
+      const before = source.slice(last, match.index);
+      const bracketFormat = groups.mask !== undefined || (atom && ("href" in atom || "mention" in atom));
+      html += wrap(bracketFormat && before.endsWith("!" + LINK_AFTER_BANG) ? before.slice(0, -LINK_AFTER_BANG.length) : before);
+    }
+    last = match.index + match[0].length;
+    if (atom) html += renderAtom(atom, classes, resolveMention);
     else if (groups.emphasis) html += nested(groups.emphasized, groups.emphasis);
     else if (groups.mask) html += nested(groups.mask, "mask");
     else if (groups.strikethrough) html += nested(groups.strikethrough, "strikethrough");

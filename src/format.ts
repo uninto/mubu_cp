@@ -33,18 +33,25 @@ interface SearchHit {
 export function searchExcerpt(result: SearchHit, terms: string[]): string {
   const snippets = [result.snippet, ...(result.nodes ?? []).map((node) => plainText(node.text))]
     .filter((text): text is string => Boolean(text)).map((text) => text.replace(/\s+/g, " ").trim());
-  for (const text of snippets) {
-    // 直接在原文上不区分大小写查找：先转小写再取位置，遇到 İ 这类变长字符会错位
-    const matches = terms.map((term) => text.search(new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")))
-      .filter((offset) => offset >= 0);
-    if (matches.length) {
-      const start = Math.max(0, Math.min(...matches) - 32);
-      const end = start + 100;
-      return `${start ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
-    }
+  // 在原文上按 Unicode 忽略大小写，先转小写会改变 İ 等字符的长度。
+  const patterns = terms.map(term => {
+    const literal = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const lower = literal.toLowerCase();
+    return new RegExp(lower.length === literal.length ? literal : literal + "|" + lower, "iu");
+  });
+  let text = snippets[0] ?? "";
+  let start = 0;
+  for (const snippet of snippets) {
+    const matches = patterns.map(pattern => snippet.search(pattern)).filter(offset => offset >= 0);
+    if (!matches.length) continue;
+    text = snippet;
+    start = Math.max(0, Math.min(...matches) - 32);
+    break;
   }
-  const fallback = snippets[0] ?? "";
-  return fallback.length > 100 ? `${fallback.slice(0, 100)}…` : fallback;
+  let end = start + 100;
+  if (splitsSurrogatePair(text, start)) start--;
+  if (splitsSurrogatePair(text, end)) end++;
+  return `${start ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
 }
 
 // 列表只需要日期判断新旧，时分秒徒增上下文

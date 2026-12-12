@@ -62,3 +62,11 @@ test("搜索摘要在小写后变长的字符后面仍截到命中词附近", ()
   assert.match(excerpt, /^…İ+ Target here$/, "保留原文大小写");
   assert.match(searchExcerpt({ snippet: "价格 (1+1) 元" }, ["(1+1)"]), /\(1\+1\)/, "正则特殊字符按字面查找");
 });
+
+test("搜索摘要在命中词两侧和无命中时都保留完整的 Unicode 字符", () => {
+  const left = "🌞" + "甲".repeat(31) + "目标";
+  const right = "目标" + "乙".repeat(97) + "🌞";
+  assert.equal(searchExcerpt({ snippet: left }, ["目标"]), left);
+  assert.equal(searchExcerpt({ snippet: right }, ["目标"]), right);
+  assert.equal(searchExcerpt({ snippet: right }, ["缺失"]), right);
+});

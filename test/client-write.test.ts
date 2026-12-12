@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { docToMarkdown, IMAGE_HOST, markdownToOutline, richOutline, type MubuNode } from "../src/markdown.ts";
 import { readTable, renderTable } from "../src/table.ts";
-import { appendOutlineNodes, deleteNode, findNode, mentionResolver, updateNode, validateNewOutline } from "../src/mubu-client.ts";
+import { appendOutlineNodes, deleteNode, findNode, mentionResolver, UnconfirmedWrite, updateNode, validateNewOutline } from "../src/mubu-client.ts";
 
 function stubFetch(t: TestContext, route: (path: string, body: string) => Response) {
   const previousFetch = globalThis.fetch;
@@ -161,7 +161,7 @@ test("追加响应超时后用同一批 ID 回读，无法确认时提供 ID 和
     }
     return success({ baseVersion: writes, definition: { nodes: visible ? nodes : [] } });
   });
-  assert.equal(await appendOutlineNodes("D", [{ text: "例会" }], "U"), 1);
+  assert.deepEqual(await appendOutlineNodes("D", [{ text: "例会" }], "U"), { version: 1 });
   visible = false;
   await assert.rejects(appendOutlineNodes("D", [{ text: "周报" }], "U"), (error: Error) => {
     assert.ok(error.message.includes(nodes[0].id!));
@@ -182,6 +182,133 @@ test("明确拒绝追加时保留原业务错误，不能当作响应超时", as
   assert.equal(reads, 1);
 });
 
+test("回读不能早于提交回执或修改前的文档，即使目标内容完全吻合", async t => {
+  const original = { id: "A", text: "<span>原文</span>" };
+  let latestVersion: number | undefined;
+  let readVersion = 8;
+  let saved: MubuNode[] | undefined;
+  let writes = 0;
+  stubFetch(t, (path, body) => {
+    if (path.endsWith("/events")) {
+      const [event] = JSON.parse(body).events;
+      writes++;
+      saved = event.created ? [original, event.created[0].node] : event.updated ? [event.updated[0].updated] : [];
+      return success({ latestVersion });
+    }
+    const reply = success({ baseVersion: saved ? readVersion : 7, definition: { nodes: saved ?? [original] } });
+    saved = undefined;
+    return reply;
+  });
+  latestVersion = 9;
+  const stale = /未确认.*回读版本 8.*提交版本 9/;
+  await assert.rejects(appendOutlineNodes("D", [{ text: "新增" }], "M"), stale);
+  await assert.rejects(updateNode("D", "id:A", "改后", undefined, "M"), stale);
+  await assert.rejects(deleteNode("D", "id:A", "M"), stale);
+  readVersion = 9;
+  assert.deepEqual(await updateNode("D", "id:A", "改后", undefined, "M"), { version: 9 });
+  latestVersion = undefined;
+  readVersion = 6;
+  await assert.rejects(updateNode("D", "id:A", "改后", undefined, "M"), /未确认.*回读版本 6.*原版本 7/);
+  assert.equal(writes, 5);
+});
+
+test("另一端紧接着追加时，明确已找回本次新增内容，避免重复追加", async t => {
+  let saved: MubuNode[] = [];
+  let writes = 0;
+  stubFetch(t, (path, body) => {
+    if (path.endsWith("/events")) {
+      writes++;
+      const [event] = JSON.parse(body).events;
+      saved = [event.created[0].node, { id: "other", text: "别处追加" }];
+      return success({ latestVersion: 8 });
+    }
+    return success({ baseVersion: saved.length ? 9 : 7, definition: { nodes: saved } });
+  });
+  await assert.rejects(appendOutlineNodes("D", [{ text: "本次新增" }], "M"), (error: Error) => {
+    assert.ok(error.message.includes(saved[0].id!));
+    assert.match(error.message, /本次新增节点.*已存在.*勿重复追加/);
+    assert.doesNotMatch(error.message, /再重试/);
+    return true;
+  });
+  assert.equal(writes, 1);
+});
+
+test("批量追加只找回被移动、改写的子节点时仍提示勿重复追加", async t => {
+  let saved: MubuNode[] = [];
+  let writes = 0;
+  stubFetch(t, (path, body) => {
+    if (path.endsWith("/events")) {
+      writes++;
+      const child = JSON.parse(body).events[0].created[0].node.children[0];
+      saved = [{ id: "other", text: "其他分组", children: [{ ...child, text: "被修改" }] }];
+      return success({ latestVersion: 8 });
+    }
+    return success({ baseVersion: saved.length ? 9 : 7, definition: { nodes: saved } });
+  });
+  const batch = [{ text: "甲", children: [{ text: "子节点" }] }, { text: "乙" }];
+  await assert.rejects(appendOutlineNodes("D", batch, "M"), error => {
+    assert.ok(error instanceof UnconfirmedWrite);
+    assert.match(error.message, /未确认.*1\/3.*已存在.*勿重复追加/);
+    assert.doesNotMatch(error.message, /再重试/);
+    return true;
+  });
+  assert.equal(writes, 1);
+});
+
+test("回读图片字段损坏时保留写入未确认状态和防重复提示", async t => {
+  let nodes: unknown[] = [];
+  stubFetch(t, (path, body) => {
+    if (path === "/a.gif") return new Response(gif);
+    if (path.endsWith("/events")) {
+      nodes = [{ ...JSON.parse(body).events[0].created[0].node, images: [null] }];
+      return success({ latestVersion: 8 });
+    }
+    return success({ baseVersion: nodes.length ? 8 : 7, definition: { nodes } });
+  });
+  await assert.rejects(appendOutlineNodes("D", [{ text: "附图", images: [IMAGE_HOST + "a.gif"] }], "M"), error => {
+    assert.ok(error instanceof UnconfirmedWrite);
+    assert.match(error.message, /未确认.*内容不一致.*已存在.*勿重复追加/);
+    return true;
+  });
+});
+
+test("加密文档明确拒绝协同写入时保留原因，不重发也不额外回读", async t => {
+  const paths: string[] = [];
+  stubFetch(t, path => {
+    paths.push(path);
+    if (path.endsWith("/events")) return Response.json({ code: 2003, msg: "Password Empty!" }, { status: 500 });
+    return success({ baseVersion: 0 });
+  });
+  await assert.rejects(appendOutlineNodes("D", [{ text: "周报" }], "U"), { code: 2003, message: /文档已加密/ });
+  assert.deepEqual(paths, ["/v3/api/document/edit/get", "/v3/api/colla/events"]);
+});
+
+test("响应中断后只提交一次并回读，只有追加的随机 ID 能区分本次提交与他人同样的操作", async t => {
+  let version = 0;
+  const nodes: MubuNode[] = [];
+  const calls: string[] = [];
+  stubFetch(t, (path, body) => {
+    if (path.endsWith("/edit/get")) {
+      calls.push("get");
+      return success({ baseVersion: version, definition: { nodes } });
+    }
+    const [event] = JSON.parse(body).events;
+    calls.push(event.name);
+    version++;
+    if (event.created) nodes.push(event.created[0].node);
+    else if (event.updated) Object.assign(nodes[0], event.updated[0].updated);
+    else nodes.pop();
+    if (event.updated) throw new Error("响应中断");
+    return Response.json({ code: -1, msg: event.created ? "auth service timed out" : "服务器异常" }, { status: 500 });
+  });
+  assert.deepEqual(await appendOutlineNodes("D", [{ text: "初稿" }], "U"), { version: 1 });
+  await assert.rejects(updateNode("D", "初稿", "定稿", undefined, "U"), /响应中断.*版本 2.*目标状态.*无法确认本次提交.*勿重试/);
+  assert.equal(nodes[0].text, "<span>定稿</span>");
+  await assert.rejects(deleteNode("D", "定稿", "U"), /服务器异常.*版本 3.*目标状态.*无法确认本次提交.*勿重试/);
+  assert.equal(nodes.length, 0);
+  assert.deepEqual(calls, ["get", "create", "get", "get", "update", "get", "get", "delete", "get"]);
+});
+
 test("修改和删除的提交响应中断时明确提示结果未知，不自动重发", async t => {
   let writes = 0;
   stubFetch(t, path => {
@@ -195,6 +322,40 @@ test("修改和删除的提交响应中断时明确提示结果未知，不自�
   await assert.rejects(updateNode("D", "id:ABC", "修改", undefined, "U"), message);
   await assert.rejects(deleteNode("D", "id:ABC", "U"), message);
   assert.equal(writes, 2);
+});
+
+test("提交中断后读到与修改前相同的内容不能证明这次修改成功", async t => {
+  let version = 7;
+  stubFetch(t, path => {
+    if (path.endsWith("/events")) throw new Error("连接中断");
+    return success({ baseVersion: version++, definition: { nodes: [{ id: "A", text: "<span>原文</span>" }] } });
+  });
+  await assert.rejects(updateNode("D", "id:A", "原文", undefined, "U"), /结果未知.*连接中断.*未确认.*相同内容/);
+});
+
+test("提交中断且回读版本缺失、停滞或跳跃时，即使内容吻合也不能确认本次操作", async t => {
+  const node = { id: "A", text: "待修改" };
+  let version: number | undefined;
+  let saved: MubuNode[] | undefined;
+  let writes = 0;
+  stubFetch(t, (path, body) => {
+    if (path.endsWith("/events")) {
+      const [event] = JSON.parse(body).events;
+      saved = event.created ? [node, event.created[0].node] : event.updated ? [event.updated[0].updated] : [];
+      writes++;
+      throw new Error("响应中断");
+    }
+    const reply = success({ baseVersion: saved ? version : 7, definition: { nodes: saved ?? [node] } });
+    saved = undefined;
+    return reply;
+  });
+  for (version of [undefined, 7, 9]) {
+    const reason = /结果未知.*响应中断.*未确认.*版本/;
+    await assert.rejects(appendOutlineNodes("D", [{ text: "新增" }], "M"), reason);
+    await assert.rejects(updateNode("D", "id:A", "已修改", undefined, "M"), reason);
+    await assert.rejects(deleteNode("D", "id:A", "M"), reason);
+  }
+  assert.equal(writes, 9);
 });
 
 test("节点修改或删除提交后回读中断时要提示先核对原节点 ID", async t => {
@@ -222,6 +383,21 @@ test("不可读取的原生表格不能被提示文字覆盖", async t => {
     return success({ baseVersion: 1, definition: { nodes } });
   });
   await assert.rejects(updateNode("D", "id:B", "替换内容", undefined, "U"), /表格/);
+});
+
+test("无法读取的表格与其他节点正文发生 ID 冲突时，明确指向网页，不能拿警告当作正文", async t => {
+  const nodes = [{ id: "A", text: "id:T" }, { id: "T", text: '<div class="table-container"></div>' }];
+  const warning = docToMarkdown("测试", nodes, { includeIds: true }).trim().split("\n").at(-1)!;
+  let writes = 0;
+  stubFetch(t, path => {
+    if (path.endsWith("/events")) writes++;
+    return success({ baseVersion: 1, definition: { nodes } });
+  });
+  for (const target of ["id:T", warning]) {
+    await assert.rejects(deleteNode("D", target, "U"), /表格.*幕布网页/);
+    await assert.rejects(updateNode("D", target, "改", undefined, "U"), /表格.*幕布网页/);
+  }
+  assert.equal(writes, 0);
 });
 
 test("修改后节点被移动不能确认成功", async t => {
@@ -261,6 +437,65 @@ test("回读检测追加错位、修改丢失未指定内容、删除波及其�
   await assert.rejects(deleteNode("D", "id:A", "U"), /未确认/);
 });
 
+test("回读中原有节点 ID 仍在但正文丢失或子节点移位，不能确认写入成功", async t => {
+  const sibling = { id: "B", text: "原文", children: [{ id: "C", text: "子" }] };
+  const target = { id: "A", text: "目标" };
+  let saved: MubuNode[] | undefined;
+  stubFetch(t, (path, body) => {
+    if (path.endsWith("/events")) {
+      const [event] = JSON.parse(body).events;
+      const lost = { ...sibling, text: "" };
+      if (event.created) saved = [target, lost, event.created[0].node];
+      else if (event.updated) saved = [event.updated[0].updated, lost];
+      else saved = [{ ...sibling, children: [] }, ...sibling.children];
+      return success();
+    }
+    const response = success({ baseVersion: saved ? 2 : 1, definition: { nodes: saved ?? [target, sibling] } });
+    saved = undefined;
+    return response;
+  });
+  await assert.rejects(appendOutlineNodes("D", [{ text: "新节点" }], "U"), /未确认/);
+  await assert.rejects(updateNode("D", "目标", "改", undefined, "U"), /未确认/);
+  await assert.rejects(deleteNode("D", "目标", "U"), /未确认/);
+});
+
+test("别处正文变化只在提交明确成功且有额外版本时提示，目标、子树和内容缺失仍须拒绝", async t => {
+  const child = { id: "C", text: "子" };
+  const original = { id: "A", text: "原文", children: [child] };
+  const other = { id: "B", text: "同事原文", note: "保留" };
+  let saved: MubuNode[] | undefined;
+  let version: number | undefined;
+  let damage: (nodes: MubuNode[]) => void;
+  let interrupted = false;
+  stubFetch(t, (path, body) => {
+    if (path.endsWith("/events")) {
+      const update = JSON.parse(body).events[0].updated[0].updated;
+      saved = [{ ...original, ...update }, { ...other, text: "同事新文" }];
+      damage(saved);
+      if (interrupted) throw new Error("提交中断");
+      return success();
+    }
+    const reply = success({ baseVersion: saved ? version : 1, definition: { nodes: saved ?? [original, other] } });
+    saved = undefined;
+    return reply;
+  });
+  const write = () => updateNode("D", "id:A", "新文", undefined, "M");
+  damage = () => {};
+  for (version of [undefined, 1, 2]) await assert.rejects(write(), /未确认/);
+  version = 3;
+  interrupted = true;
+  await assert.rejects(write(), /结果未知.*提交中断.*未确认/);
+  interrupted = false;
+  for (damage of [
+    nodes => { nodes[0].text = "不是要求的新文"; },
+    nodes => { nodes[0].children = [{ ...child, text: "子节点被覆盖" }]; },
+    nodes => { nodes[1].text = "<span>&nbsp;</span>"; },
+    nodes => { nodes[1].note = ""; },
+    nodes => { nodes.pop(); },
+    nodes => { nodes.reverse(); },
+  ] as ((nodes: MubuNode[]) => void)[]) await assert.rejects(write(), /未确认/);
+});
+
 test("独立关联须指向其他节点，跨文档预取与行内语法一致", async (t) => {
   await assert.rejects(validateNewOutline([{ text: "[[缺失]]", rich: true }]), /找不到关联目标/);
   let saved: MubuNode[] = [];
@@ -293,6 +528,37 @@ test("照抄转义过的正文应找到原节点，纯文本中的待办标记�
   assert.throws(() => findNode([{ ...nodes[1], taskStatus: 2 }, nodes[2]], "[x] 项目"), /2 个同名节点/);
   assert.throws(() => findNode(nodes, "说明 <!-- id:B -->"), /无法确定/);
   assert.throws(() => findNode([nodes[0], { id: "B", text: "说明" }], "说明 <!-- id:B -->"), /无法确定/);
+});
+
+test("节点正文恰好是另一节点的 ID 写法时，拒绝歧义，带注释的完整正文仍能分别定位", async t => {
+  const nodes = [{ id: "A", text: "<span>id:B</span>" }, { id: "B", text: "保留" }];
+  let writes = 0;
+  stubFetch(t, path => {
+    if (path.endsWith("/events")) writes++;
+    return success({ baseVersion: 1, definition: { nodes } });
+  });
+  await assert.rejects(deleteNode("D", "id:B", "U"), /无法确定.*include_ids/);
+  await assert.rejects(updateNode("D", "id:B", "改", undefined, "U"), /无法确定.*include_ids/);
+  assert.equal(writes, 0);
+  const lines = docToMarkdown("测试", nodes, { includeIds: true }).split("\n");
+  assert.equal(findNode(nodes, lines[2]).node.id, "A");
+  assert.equal(findNode(nodes, lines[3]).node.id, "B");
+  nodes[0].text = "<span>id:B\n第二行</span>";
+  assert.throws(() => findNode(nodes, "id:B"), /无法确定.*include_ids/);
+  assert.equal(findNode(nodes, lines[3]).node.id, "B");
+});
+
+test("裸 ID 与正文冲突时指引复制全部行，不能在裸 ID 和末行之间循环", () => {
+  for (const body of ["第一行\n第二行", renderTable([["标题"], ["内容"]])]) {
+    const nodes = [{ id: "A", text: "id:B" }, { id: "B", text: body }];
+    const md = docToMarkdown("测试", nodes, { includeIds: true });
+    const target = md.slice(md.indexOf("<!-- id:A -->") + "<!-- id:A -->".length).trim();
+    for (const partial of ["id:B", target.split("\n").at(-1)!]) {
+      assert.throws(() => findNode(nodes, partial), /include_ids.*完整正文.*全部行/);
+    }
+    assert.equal(findNode(nodes, target).node.id, "B");
+    assert.throws(() => findNode(nodes, target.replace(/第一行|标题/, "旧值")), /正文.*不一致/);
+  }
 });
 
 test("带列表和引用续行的节点能按读取结果定位，正文过期时拒绝修改", () => {

@@ -60,6 +60,16 @@ test("多词搜索包含非相邻匹配，排除只匹配部分词的结果，�
   assert.deepEqual(result.content[0].text.split("\n").map((line) => line.split(" | ")[0]), ["📄 A", "📄 B"]);
 });
 
+test("搜索摘要保留原始关键词，在 Unicode 大小写转换后仍截到命中处", async t => {
+  let snippet = "";
+  stubApi(t, () => ({ documents: [{ id: "A", name: "文档", snippet }] }));
+  for (const [query, match] of [["İ", "İ"], ["İ", "i\u0307"], ["k", "K"], ["𐐨", "𐐀"]]) {
+    snippet = "甲".repeat(121) + match;
+    const result = await handlers.get("mubu_search")!({ query });
+    assert.ok(result.content[0].text.endsWith(match), query);
+  }
+});
+
 test("前两个词无交集时立即停止查询其余词", async (t) => {
   const calls: unknown[] = [];
   stubApi(t, (_path, { keywords }) => {
@@ -223,6 +233,37 @@ test("初始 Markdown 中的非法日期、链接、本地关联和损坏图片�
     await assert.rejects(handlers.get("mubu_create_doc")!({ name: "测试", content_format: "markdown", content }), message);
     assert.ok(!calls.some((path) => path.endsWith("/create_doc")), "非法正文不能留下空文档");
   }
+});
+
+test("提交成功且另有版本时，确认目标并提示其他节点正文变化，不重发", async t => {
+  let version = 1;
+  const nodes: MubuNode[] = [{ id: "B", text: "周一" }];
+  const events: string[] = [];
+  stubApi(t, (path, body) => {
+    if (path.endsWith("/info")) return { id: "M" };
+    if (path.endsWith("/edit/get")) return { baseVersion: version, definition: { nodes } };
+    assert.ok(path.endsWith("/events"));
+    const [event] = body.events as [{ name: string; created?: { node: MubuNode }[]; updated?: { updated: MubuNode }[] }];
+    events.push(event.name);
+    if (event.created) nodes.push(event.created[0].node);
+    else if (event.updated) Object.assign(nodes[1], event.updated[0].updated);
+    else nodes.pop();
+    version += 2;
+    nodes[0].text = "他人正文" + version;
+    return {};
+  });
+  for (const [name, args, status] of [
+    ["mubu_write_doc", { text: "草案" }, "已写入"],
+    ["mubu_update_node", { target: "草案", text: "定稿" }, "已修改"],
+    ["mubu_delete_node", { target: "定稿" }, "已删除 1 个节点"],
+  ] as const) {
+    const result = await handlers.get(name)!({ doc_id: "D", ...args });
+    const message = result.content[0].text;
+    assert.ok(message.startsWith(status));
+    assert.match(message, /其他节点.*B.*正文.*变化/);
+    assert.doesNotMatch(message, /未确认|他人正文/);
+  }
+  assert.deepEqual(events, ["create", "update", "delete"]);
 });
 
 test("新建、整表修改和读取使用原生表格，非表格内容不能覆盖表格，纯文本追加不转换", async t => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { apiPost, appendOutlineNodes, ensureDeletable } from "../src/mubu-client.ts";
+import { apiPost, appendOutlineNodes, ensureDeletable, updateNode } from "../src/mubu-client.ts";
 import { IMAGE_HOST } from "../src/markdown.ts";
 
 process.env.MUBU_JWT_TOKEN = "offline";
@@ -78,6 +78,24 @@ test("附件图片并发读取；遇到 429 后不再发出排队的附件和写
   assert.equal(calls.at(-1), "/manual");
 });
 
+test("并发读返回不同的暂停时间，后到的短暂停不能提前放行排队的写入", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const paths: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    paths.push(new URL(url).pathname);
+    if (paths.length > 2) return Response.json({ code: 0 });
+    return new Response("限流", { status: 429, headers: { "Retry-After": paths.length === 1 ? "120" : "0" } });
+  });
+  const results = await Promise.allSettled([apiPost("/v3/api/list/get"), apiPost("/v3/api/list/search"), apiPost("/write")]);
+  assert.ok(results.every(result => result.status === "rejected"));
+  now += 119_999;
+  await assert.rejects(apiPost("/early"), /429.*本次未发送/);
+  now++;
+  await apiPost("/manual");
+  assert.deepEqual(paths, ["/v3/api/list/get", "/v3/api/list/search", "/manual"]);
+});
+
 test("HTTP 日期形式的限流和无等待时间的拒绝均阻止排队中的请求", async t => {
   let now = Math.floor(Date.now() / 1000) * 1000;
   t.mock.method(Date, "now", () => now);
@@ -136,6 +154,21 @@ test("读请求遇到 429 后，排队中尚未发出的请求被拒绝且不发
   assert.ok(results.slice(6).every(r => r.status === "rejected" && /本次未发送/.test(String(r.reason))));
 });
 
+test("明确限流的响应体即使中断也不回读，不丢失 HTTP 状态和中断原因", async t => {
+  t.mock.method(Date, "now", () => Date.UTC(2099, 0, 1));
+  const paths: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    const path = new URL(url).pathname;
+    paths.push(path);
+    if (path.endsWith("/edit/get")) return Response.json({ code: 0, data: { baseVersion: 1, definition: { nodes: [{ id: "A", text: "旧" }] } } });
+    return new Response(new ReadableStream({ start(controller) { controller.error(new Error("响应体中断")); } }),
+      { status: 429, headers: { "Retry-After": "120" } });
+  });
+  await assert.rejects(updateNode("D", "id:A", "新", undefined, "U"), /429.*响应体中断/);
+  await assert.rejects(apiPost("/next"), /429.*本次未发送/);
+  assert.deepEqual(paths, ["/v3/api/document/edit/get", "/v3/api/colla/events"]);
+});
+
 test("写入返回 503 带 Retry-After 时仍回读一次确认，其余请求照常暂停", async t => {
   t.mock.method(Date, "now", () => Date.UTC(2100, 0, 1));
   const nodes: { id: string; text: string }[] = [];
@@ -147,7 +180,7 @@ test("写入返回 503 带 Retry-After 时仍回读一次确认，其余请求�
     nodes.push(...JSON.parse(String(init.body)).events[0].created.map((entry: { node: { id: string; text: string } }) => entry.node));
     return new Response("busy", { status: 503, headers: { "Retry-After": "30" } });
   });
-  assert.equal(await appendOutlineNodes("D", [{ text: "已落盘" }], "M"), 1);
+  assert.deepEqual(await appendOutlineNodes("D", [{ text: "已落盘" }], "M"), { version: 1 });
   assert.deepEqual(paths.map(path => path.split("/").pop()), ["get", "events", "get"]);
   await assert.rejects(apiPost("/v3/api/list/get"), /暂停/);
 });

@@ -86,6 +86,25 @@ test("行内代码保留反斜杠和较短的反引号串", () => {
   assert.equal(renderRichText("\\`字面`", noMention), "<span>`字面`</span>");
 });
 
+test("感叹号后的零宽分隔符只在链接、关联和挖空的格式边界移除", () => {
+  const literal = "!\u200b\u200b[";
+  assert.equal(renderRichText("`" + literal + "`", noMention), '<span class="codespan">' + literal + '</span>');
+  assert.equal(renderRichText(literal, noMention), "<span>" + literal + "</span>");
+  assert.equal(renderRichText("#标签" + literal, noMention), '<span class="tag">#标签</span><span>' + literal + '</span>');
+  const href = "https://example.com/" + literal;
+  assert.ok(renderRichText("[链接](" + href + ")", noMention).includes('href="' + href + '"'));
+  assert.ok(renderRichText("[链接" + literal + "](https://example.com/)", noMention).includes('>链接' + literal + '</span>'));
+  const mention = (label: string) => ({ docId: "D", nodeId: "N", label });
+  for (const [text, fragment] of [
+    ["链接](https://example.com/)", '<a class="content-link"'],
+    ["[节点]]", '<span class="node-mention"'],
+    ["=文字=]", '<span class="mask">'],
+  ]) {
+    assert.ok(renderRichText(literal + text, mention).startsWith("<span>!</span>" + fragment), text);
+  }
+  assert.ok(renderRichText("[[说明" + literal + "]]", mention).includes("<span>说明" + literal + "</span>"));
+});
+
 test("网址里的反引号不能让后续代码示例变成图片附件", () => {
   const input = '<a href="https://example.com/`x">链接</a><span> </span><span class="codespan">![](/tmp/a.png)</span>';
   const markdown = htmlToRich(input);
