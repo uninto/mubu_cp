@@ -60,6 +60,34 @@ test("多词搜索包含非相邻匹配，排除只匹配部分词的结果，�
   assert.deepEqual(result.content[0].text.split("\n").map((line) => line.split(" | ")[0]), ["📄 A", "📄 B"]);
 });
 
+test("搜索按标题匹配程度取前 20 条，同等匹配保留原顺序并给出剩余数", async t => {
+  const bodyHits = Array.from({ length: 21 }, (_, i) => ({
+    id: String(i), name: `记录 ${i}`, snippet: "项目进度和计划",
+  }));
+  stubApi(t, () => ({
+    documents: [
+      { id: "Z", name: "项目季度计划" }, ...bodyHits, { id: "A", name: "项目年度计划" },
+    ],
+    folders: [{ id: "F", name: "项目计划归档" }, { id: "E", name: "项目 计划" }],
+  }));
+  const result = await handlers.get("mubu_search")!({ query: "项目 计划" });
+  const lines = result.content[0].text.split("\n");
+  assert.equal(lines.pop(), "…另有 5 条未显示，请换更具体的关键词");
+  assert.deepEqual(lines.map(line => line.split(" | ")[0]), [
+    "📁 E", "📄 Z", "📄 A", "📁 F", ...bodyHits.slice(0, 16).map(({ id }) => `📄 ${id}`),
+  ]);
+});
+
+test("多词搜索分别按文档和文件夹的 ID 求交集", async t => {
+  const shared = { id: "S", name: "项目计划" };
+  const swapped = { id: "X", name: "项目 计划" };
+  stubApi(t, (_path, { keywords }) => keywords === "项目"
+    ? { documents: [swapped, shared], folders: [shared] }
+    : { documents: [shared], folders: [swapped, shared] });
+  const result = await handlers.get("mubu_search")!({ query: "项目 计划" });
+  assert.deepEqual(result.content[0].text.split("\n"), ["📄 S | 项目计划", "📁 S | 项目计划"]);
+});
+
 test("搜索摘要保留原始关键词，在 Unicode 大小写转换后仍截到命中处", async t => {
   let snippet = "";
   stubApi(t, () => ({ documents: [{ id: "A", name: "文档", snippet }] }));

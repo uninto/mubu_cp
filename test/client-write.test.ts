@@ -85,6 +85,19 @@ test("追加内容含无效关联时，不先读取图片或发送写入", async
   assert.deepEqual(calls, ["/v3/api/document/edit/get"]);
 });
 
+test("大纲或子节点列表有空位时，预检和追加都必须在提交前失败", async t => {
+  const calls: string[] = [];
+  stubFetch(t, path => {
+    calls.push(path);
+    return success({ baseVersion: 0 });
+  });
+  for (const outline of [Array(1), [{ text: "父节点", children: Array(1) }]]) {
+    await assert.rejects(validateNewOutline(outline), /大纲节点不能为空/);
+    await assert.rejects(appendOutlineNodes("D", outline, "U"), /大纲节点不能为空/);
+  }
+  assert.ok(calls.every(path => path.endsWith("/edit/get")));
+});
+
 test("新节点的关联标题保留同批目标名称中的井号", async () => {
   const outline = ["引用 [[目标 C#基础]]", "目标 [[C#基础]]", "C#基础"].map(text => ({ text, rich: true }));
   await validateNewOutline(outline);

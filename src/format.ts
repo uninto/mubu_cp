@@ -31,23 +31,35 @@ interface SearchHit {
 
 // 取命中词附近约 100 字作为搜索摘要
 export function searchExcerpt(result: SearchHit, terms: string[]): string {
-  const snippets = [result.snippet, ...(result.nodes ?? []).map((node) => plainText(node.text))]
-    .filter((text): text is string => Boolean(text)).map((text) => text.replace(/\s+/g, " ").trim());
   // 在原文上按 Unicode 忽略大小写，先转小写会改变 İ 等字符的长度。
-  const patterns = terms.map(term => {
+  const pattern = new RegExp(terms.map(term => {
     const literal = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const lower = literal.toLowerCase();
-    return new RegExp(lower.length === literal.length ? literal : literal + "|" + lower, "iu");
+    return lower.length === literal.length ? literal : literal + "|" + lower;
+  }).join("|"), "iu");
+  let text: string | undefined;
+  let match = -1;
+  const consider = (raw?: string) => {
+    if (!raw) return;
+    const snippet = raw.replace(/\s+/g, " ").trim();
+    match = snippet.search(pattern);
+    if (text === undefined || match >= 0) text = snippet;
+  };
+  const { snippet } = result;
+  if (snippet != null && typeof snippet !== "string") throw new TypeError("幕布搜索结果的摘要格式无效");
+  consider(snippet);
+  // 命中后仍校验剩余节点，但不再解析正文。
+  const nodes = result.nodes ?? [];
+  if (!Array.isArray(nodes)) throw new TypeError("幕布搜索结果的 nodes 不是数组");
+  nodes.forEach(node => {
+    const html = node?.text;
+    if (!node || typeof node !== "object" || Array.isArray(node) || html != null && typeof html !== "string") {
+      throw new TypeError("幕布搜索结果的节点格式无效");
+    }
+    if (match < 0) consider(plainText(html));
   });
-  let text = snippets[0] ?? "";
-  let start = 0;
-  for (const snippet of snippets) {
-    const matches = patterns.map(pattern => snippet.search(pattern)).filter(offset => offset >= 0);
-    if (!matches.length) continue;
-    text = snippet;
-    start = Math.max(0, Math.min(...matches) - 32);
-    break;
-  }
+  if (!text) return "";
+  let start = Math.max(0, match - 32);
   let end = start + 100;
   if (splitsSurrogatePair(text, start)) start--;
   if (splitsSurrogatePair(text, end)) end++;

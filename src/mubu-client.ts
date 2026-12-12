@@ -7,7 +7,7 @@ import {
   htmlToRich, htmlToText, IMAGE_HOST, plainText, indentNodeContent, singleTable, codeBlockText, nodeContentToMarkdown, splitImages, ROOT_TABLE,
   type MubuImage, type MubuNode, type OutlineItem,
 } from "./markdown.ts";
-import { parseRichPrefix, randomId, renderRichText, taskDate, type MentionTarget, type RichPrefix } from "./rich.ts";
+import { escapeHtml, parseRichPrefix, randomId, renderRichText, taskDate, type MentionTarget, type RichPrefix } from "./rich.ts";
 
 const API_BASE = "https://api2.mubu.com";
 const REQUEST_TIMEOUT_MS = 15000;
@@ -73,10 +73,10 @@ const errorMessage = (error: unknown) => error instanceof Error ? error.message 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-// 原生 TimeoutError 也有数字 code，只有幕布明确拒绝的请求才能跳过回读。
 /** 写入请求已发出、但回读没能确认结果：可能已写入，不能直接重试 */
 export class UnconfirmedWrite extends Error {}
 
+// 原生 TimeoutError 也有数字 code，只有幕布明确拒绝的请求才能跳过回读。
 class MubuRejection extends Error {
   readonly code?: number;
 
@@ -307,19 +307,11 @@ export function outlineNodes(document: DocumentData): MubuNode[] {
 }
 
 /** 提交给幕布协同接口的节点 */
-interface CreatedNode {
+interface CreatedNode extends MubuNode {
   id: string;
   taskStatus: number;
   text: string;
-  note?: string;
-  heading?: number;
-  emoji?: string;
-  images?: MubuImage[];
   imageLayouts?: { count: number }[];
-  deadline?: number;
-  remindAt?: number;
-  deadlineType?: string;
-  remindType?: string;
   modified: number;
   children: CreatedNode[];
 }
@@ -384,8 +376,7 @@ const sameImages = (expected: MubuImage[], saved: MubuImage[]) =>
   Array.isArray(expected) && Array.isArray(saved) && expected.length === saved.length
   && expected.every((image, index) => typeof image?.uri === "string" && image.uri === saved[index]?.uri);
 
-const asHtml = (value: string) => `<span>${value.replaceAll("&", "&amp;")
-  .replaceAll("<", "&lt;").replaceAll(">", "&gt;").replace(/\r\n?/g, "\n")}</span>`; // 换行存原样 \n，同 rich.ts 的 plain
+const asHtml = (value: string) => `<span>${escapeHtml(value).replace(/\r\n?/g, "\n")}</span>`;
 
 /** 先分配 id、拆出开头标记，关联才能指向同一批新建的节点 */
 interface PreparedNode {
@@ -398,13 +389,24 @@ interface PreparedNode {
 /** 正文按格式语法转换；代码块正文原样写入 */
 const richText = (item: OutlineItem) => item.rich === true && !item.code;
 
-function prepareNode(item: OutlineItem): PreparedNode {
-  return {
-    id: randomId(),
-    item,
-    prefix: richText(item) ? parseRichPrefix(item.text) : { text: item.text },
-    children: (item.children ?? []).map(prepareNode),
+function prepareOutline(outline: OutlineItem[]) {
+  const mentionTexts: string[] = [];
+  const prepare = (items: OutlineItem[]): PreparedNode[] => {
+    if (!Array.isArray(items)) throw new TypeError("大纲节点列表必须是数组");
+    const nodes: PreparedNode[] = [];
+    for (const item of items) {
+      if (item == null) throw new TypeError("大纲节点不能为空");
+      const prefix = richText(item) ? parseRichPrefix(item.text) : { text: item.text };
+      // 表格和代码块只有描述可以包含关联。
+      if (item.rich) {
+        if (!item.table && !item.code && prefix.text.includes("[[")) mentionTexts.push(prefix.text);
+        if (item.note?.includes("[[")) mentionTexts.push(item.note);
+      }
+      nodes.push({ id: randomId(), item, prefix, children: item.children == null ? [] : prepare(item.children) });
+    }
+    return nodes;
   };
+  return { prepared: prepare(outline), mentionTexts };
 }
 
 type PendingImages = Map<CreatedNode, string[]>;
@@ -441,8 +443,9 @@ async function resolveMentions(docId: string, existing: MubuNode[], prepared: Pr
   for (const text of texts) {
     if (!text?.includes("[[")) continue;
     renderRichText(text, label => {
-      const id = label.trim().match(CROSS_MENTION)?.[1];
-      if (id && id !== docId && !docs.has(id) && !local().has(label.trim())) ids.add(id);
+      const target = label.trim();
+      const id = target.match(CROSS_MENTION)?.[1];
+      if (id && id !== docId && !docs.has(id) && !local().has(target)) ids.add(id);
       return { docId, nodeId: "", label };
     });
   }
@@ -514,7 +517,7 @@ function lazyLabelIndex(existing: MubuNode[], prepared: PreparedNode[]) {
   };
 }
 
-function buildMentionResolver(docId: string, localIndex: ReturnType<typeof lazyLabelIndex>, external?: ExternalDocs) {
+function buildMentionResolver(docId: string, localIndex: ReturnType<typeof lazyLabelIndex>, external: ExternalDocs) {
   const indexes = new Map<string, Map<string, string[]>>();
   return (raw: string, exclude?: string): MentionTarget => {
     const index = localIndex();
@@ -527,7 +530,6 @@ function buildMentionResolver(docId: string, localIndex: ReturnType<typeof lazyL
       return { docId, nodeId: uniqueId(candidates, local, "本文档"), label: local };
     }
     const [, targetDoc, text] = cross;
-    if (!external) return { docId, nodeId: "", label: text };
     const nodes = external.get(targetDoc);
     if (nodes instanceof Error) throw new Error(`关联目标文档 ${targetDoc} 读取失败：${nodes.message}`);
     if (!nodes) throw new Error(`关联目标文档 ${targetDoc} 未加载`);
@@ -546,23 +548,11 @@ export function mentionResolver(docId: string, existing: MubuNode[], prepared: P
   return buildMentionResolver(docId, lazyLabelIndex(existing, prepared), external);
 }
 
-/** 正文和描述里可能含关联的文字 */
-function mentionTexts(prepared: PreparedNode[], texts: string[] = []): string[] {
-  for (const { item, prefix, children } of prepared) {
-    if (item.rich) {
-      if (!item.table && !item.code && prefix.text.includes("[[")) texts.push(prefix.text);
-      if (item.note?.includes("[[")) texts.push(item.note);
-    }
-    mentionTexts(children, texts);
-  }
-  return texts;
-}
-
 /** 创建文档前检查初始正文，跨文档关联也先读目标文档核对，免得建了空文档才报错。 */
 export async function validateNewOutline(outline: OutlineItem[]): Promise<{ images: Map<string, LocalImage>; docs: ExternalDocs }> {
-  const prepared = outline.map(prepareNode);
+  const { prepared, mentionTexts } = prepareOutline(outline);
   const docs: ExternalDocs = new Map();
-  const resolve = await resolveMentions("", [], prepared, mentionTexts(prepared), docs);
+  const resolve = await resolveMentions("", [], prepared, mentionTexts, docs);
   const localSources = new Set<string>();
   const validateNode = ({ id, item, prefix, children }: PreparedNode) => {
     if (item.rich) {
@@ -608,7 +598,8 @@ function matchesOutline(expected: MubuNode[], saved: MubuNode[], check?: {
       if (!scope?.changedIds || !node.id || isTable(node.text) || isTable(actual.text) || !searchableText(actual)) return false;
       scope.changedIds.push(node.id);
     }
-    if (!matchesOutline(node.children ?? [], actual.children ?? [], scope)) return false;
+    if ((node.children?.length || actual.children?.length)
+      && !matchesOutline(node.children ?? [], actual.children ?? [], scope)) return false;
   }
   return index === saved.length;
 }
@@ -686,8 +677,8 @@ export async function appendOutlineNodes(
   docId: string, outline: OutlineItem[], memberId: string, validatedImages?: Map<string, LocalImage>, knownDocs?: ExternalDocs,
 ): Promise<WriteResult> {
   const { version, nodes } = await loadOutline(docId);
-  const prepared = outline.map(prepareNode);
-  const resolve = await resolveMentions(docId, nodes, prepared, mentionTexts(prepared), new Map(knownDocs));
+  const { prepared, mentionTexts } = prepareOutline(outline);
+  const resolve = await resolveMentions(docId, nodes, prepared, mentionTexts, new Map(knownDocs));
   const pending: PendingImages = new Map();
   const created = prepared.map((item, offset) => {
     const index = nodes.length + offset;
@@ -702,7 +693,8 @@ export async function appendOutlineNodes(
   const added = created.map(entry => entry.node);
   const ids = added.map(node => node.id).join("、");
   return submitAndRead(docId, ids, version, memberId, { name: "create", created }, (saved, { changedIds }) => {
-    if (!matchesOutline(nodes.concat(added), saved, { targets: new Set(added), changedIds })) {
+    const check = changedIds && { targets: new Set(added), changedIds };
+    if (!matchesOutline(nodes.concat(added), saved, check)) {
       throw new Error("回读的节点与提交内容不一致");
     }
   });
@@ -719,7 +711,7 @@ function walkNodes(nodes: MubuNode[], visit: (found: FoundNode) => void, path: (
   nodes.forEach((node, index) => {
     const nodePath = [...path, index];
     visit({ node, path: nodePath, parentId, index });
-    walkNodes(node.children ?? [], visit, [...nodePath, "children"], node.id ?? null);
+    if (node.children?.length) walkNodes(node.children, visit, [...nodePath, "children"], node.id ?? null);
   });
 }
 
@@ -731,7 +723,7 @@ function requireId(node: MubuNode, role = "目标节点", action = "无法安全
 }
 
 function nodeTargetVariants({ node, path }: FoundNode, docId?: string, rich?: string): string[] {
-  const depth = path.filter((part) => part === "children").length;
+  const depth = path.length / 2 - 1; // 路径由 ["nodes", 下标] 和每层的 ["children", 下标] 组成
   const content = nodeContentToMarkdown(node, docId, rich).trim();
   const table = isTable(node.text);
   const indented = indentNodeContent(content, depth, table);
@@ -759,7 +751,8 @@ export function findNode(nodes: MubuNode[], target: string, docId?: string): Fou
     walkNodes(nodes, ({ node }) => {
       if (conflict || node === byId.node) return;
       const plain = searchableText(node);
-      conflict = plain === wanted || !!explicitId && plain?.split(/[\r\n]/, 1)[0].trimEnd() === wanted;
+      if (!plain?.startsWith(wanted)) return;
+      conflict = plain === wanted || !!explicitId && plain.split(/[\r\n]/, 1)[0].trimEnd() === wanted;
     });
     if ((annotation || conflict) && isTable(byId.node.text) && searchableText(byId.node) === undefined) {
       throw new Error(`无法确定目标：表格 ${id} 无法解析，不能用警告文字核对正文，请在幕布网页确认并操作`);
@@ -855,7 +848,8 @@ export async function updateNode(docId: string, target: string, text: string, no
       throw new Error("提交前已是相同内容，无法确认本次修改是否生效");
     }
     Object.assign(node, updated);
-    if (!matchesOutline(nodes, saved, { targets: new Set([node]), changedIds })) throw new Error("未确认节点修改，回读的大纲与预期不一致");
+    const check = changedIds && { targets: new Set([node]), changedIds };
+    if (!matchesOutline(nodes, saved, check)) throw new Error("未确认节点修改，回读的大纲与预期不一致");
   });
 }
 

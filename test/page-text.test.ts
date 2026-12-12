@@ -57,6 +57,41 @@ test("搜索摘要跳过无法转换的表格节点，不让整次搜索失败",
   assert.equal(searchExcerpt({ nodes: [{ text: '<div class="table-container"><table class="auto-table"><thead><tr><th colspan="2"><span class="edit-area">x</span></th></tr></thead><tbody></tbody></table></div>' }, { text: "<span>命中内容</span>" }] }, ["命中"]), "命中内容");
 });
 
+test("优先返回摘要或首段命中，每个节点只读一次，未命中时回退到首段", () => {
+  for (const [snippet, term, expected] of [
+    ["摘要命中", "命中", "摘要命中"],
+    ["摘要", "命中", "正文命中"],
+    [undefined, "缺失", "正文命中"],
+  ] as const) {
+    const reads: string[] = [];
+    const values = ["正文命中", "后续命中"];
+    const nodes = values.map(value => ({ get text() { reads.push(value); return value; } }));
+    assert.equal(searchExcerpt({ snippet, nodes }, [term]), expected);
+    assert.deepEqual(reads, values);
+  }
+});
+
+test("搜索跳过稀疏数组的空位，仍能找到后续节点", () => {
+  const nodes: { text: string }[] = [];
+  nodes[2] = { text: "后段命中" };
+  assert.equal(searchExcerpt({ nodes }, ["命中"]), "后段命中");
+});
+
+test("摘要或首个节点命中时不能掩盖损坏的搜索结果", () => {
+  for (const nodes of [
+    {}, [null], [0], [false], ["正文"], [[]], [{ text: 123 }], [{ text: false }],
+    [{ text: "命中" }, { text: 0 }], [{ text: "命中" }, null],
+  ]) {
+    const invalid = nodes as { text: string }[];
+    assert.throws(() => searchExcerpt({ snippet: "命中", nodes: invalid }, ["命中"]), TypeError);
+    assert.throws(() => searchExcerpt({ nodes: invalid }, ["命中"]), TypeError);
+  }
+  for (const snippet of [false, 0, {}]) {
+    assert.throws(() => searchExcerpt({ snippet: snippet as string }, ["命中"]), TypeError);
+  }
+  assert.equal(searchExcerpt({ nodes: [{}, { text: "" }, { text: "命中" }] }, ["命中"]), "命中");
+});
+
 test("搜索摘要在小写后变长的字符后面仍截到命中词附近", () => {
   const excerpt = searchExcerpt({ snippet: "İ".repeat(47) + " Target here" }, ["target"]);
   assert.match(excerpt, /^…İ+ Target here$/, "保留原文大小写");

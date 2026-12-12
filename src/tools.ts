@@ -128,40 +128,49 @@ export function registerTools(server: McpServer): void {
     const query = args.query.trim().replace(/\s+/g, " ");
     if (!query) return text("无结果");
 
-    type Hit = SearchEntry & { type: "doc" | "folder" };
-    const search = async (keywords: string): Promise<Hit[]> => {
+    const search = async (keywords: string) => {
       const data = await apiPost<SearchResult>("/v3/api/list/search", { keywords });
       const docs = [data?.documents, data?.list, data?.results].find(group => group !== undefined);
       checkLists("搜索结果", docs, data?.folders);
-      const documents = (docs ?? []).map((doc): Hit => ({ ...doc, type: "doc" }));
-      const folders = (data.folders ?? []).map((folder): Hit => ({ ...folder, type: "folder" }));
-      return [...documents, ...folders];
+      return { documents: docs ?? [], folders: data.folders ?? [] };
     };
-    const lowerQuery = query.toLowerCase();
+    // 文档和文件夹可能同 ID，分别求交集，保留首词的摘要和顺序。
+    const intersect = (hits: SearchEntry[], next: SearchEntry[]) => {
+      if (!hits.length || !next.length) return [];
+      const ids = new Set<string>();
+      for (const { id } of next) ids.add(String(id));
+      return hits.filter(entry => ids.has(String(entry.id)));
+    };
     const keywords = [...new Set(query.split(" "))];
     const [first, ...rest] = keywords;
-    const terms = keywords.map((word) => word.toLowerCase());
-    const key = (r: Hit) => `${r.type}:${r.id}`;
-    let results = await search(first);
+    let { documents, folders } = await search(first);
     for (const keyword of rest) {
-      if (!results.length) break;
-      const keys = new Set((await search(keyword)).map(key));
-      results = results.filter(hit => keys.has(key(hit)));
+      if (!documents.length && !folders.length) break;
+      const next = await search(keyword);
+      documents = intersect(documents, next.documents);
+      folders = intersect(folders, next.folders);
     }
-    const ranked = results.map((result) => {
-      const title = (result.name ?? "").toLowerCase();
-      const rank = title === lowerQuery ? 0 : terms.every((term) => title.includes(term)) ? 1 : 2;
-      return { result, rank };
-    });
-    ranked.sort((a, b) => a.rank - b.rank);
 
-    const lines = ranked.slice(0, SEARCH_LIMIT).map(({ result }) => {
+    // 每档只保留可能展示的结果，同档沿用接口顺序。
+    type Hit = { result: SearchEntry; icon: string };
+    const exact: Hit[] = [], titles: Hit[] = [], body: Hit[] = [];
+    const lowerQuery = query.toLowerCase();
+    const terms = keywords.map(word => word.toLowerCase());
+    for (const [entries, icon] of [[documents, "📄"], [folders, "📁"]] as const) {
+      for (const result of entries) {
+        const title = (result.name ?? "").toLowerCase();
+        const group = title === lowerQuery ? exact : terms.every(term => title.includes(term)) ? titles : body;
+        if (group.length < SEARCH_LIMIT) group.push({ result, icon });
+      }
+    }
+    const lines = exact.concat(titles, body).slice(0, SEARCH_LIMIT).map(({ result, icon }) => {
       const hits = result.total ?? result.hits;
-      const path = result.paths?.map((part: { name?: string }) => part.name).filter(Boolean).join(" / ");
-      return [`${result.type === "folder" ? "📁" : "📄"} ${result.id}`, result.name, hits && `命中${hits}`,
+      const path = result.paths?.map(part => part.name).filter(Boolean).join(" / ");
+      return [`${icon} ${result.id}`, result.name, hits && `命中${hits}`,
         searchExcerpt(result, keywords), path && `目录：${path}`].filter(Boolean).join(" | ");
     });
-    if (ranked.length > SEARCH_LIMIT) lines.push(`…另有 ${ranked.length - SEARCH_LIMIT} 条未显示，请换更具体的关键词`);
+    const remaining = documents.length + folders.length - lines.length;
+    if (remaining) lines.push(`…另有 ${remaining} 条未显示，请换更具体的关键词`);
     return text(lines.join("\n") || "无结果（新建或改名后几秒内可能搜不到，可稍后重试或用 mubu_list_docs 查看）");
   });
 

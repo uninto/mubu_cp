@@ -49,6 +49,7 @@ function backtickRuns(source: string): BacktickRun[] {
     const skip = (index - slash - 1) % 2;
     runs.push({ index, start: index + skip, length: ticks.length - skip });
   }
+  if (runs.length < 2) return runs;
   const nextByLength = new Map<number, number>();
   for (let index = runs.length - 1; index >= 0; index--) {
     const run = runs[index];
@@ -61,21 +62,23 @@ function backtickRuns(source: string): BacktickRun[] {
 
 /** 按源文顺序解析代码，同时可收集代码外的链接、图片和关联范围。 */
 export function inlineCodeSpans(source: string, protectedRanges?: { start: number; end: number }[]): { start: number; end: number; text: string }[] {
-  const runs = source.includes("](") && source.includes("`") ? bracketIndex(source).runs : backtickRuns(source);
+  const hasCode = source.includes("`");
+  if (!hasCode && !protectedRanges) return [];
+  const hasLink = source.includes("](");
+  const runs = hasCode ? (hasLink ? bracketIndex(source).runs : backtickRuns(source)) : [];
   if (runs.length < 2 && !protectedRanges) return [];
   const spans: { start: number; end: number; text: string }[] = [];
   const linkStart = /\\[!-/:-@[-`{-~]|!?\[/g;
-  let nextMarker = source.includes("](") || source.includes("]]") ? linkStart.exec(source) : null;
+  let nextMarker = hasLink || source.includes("]]") ? linkStart.exec(source) : null;
   let linkEnd = 0;
   for (let index = 0; index < runs.length || protectedRanges && nextMarker; index++) {
     const opening = runs[index];
-    if (opening && opening.index < linkEnd) continue;
     // 较早开始的链接或代码先占用范围，网址中的反引号不能开启代码。
     while (nextMarker && (!opening || nextMarker.index < opening.index)) {
       const { 0: mark, index: start } = nextMarker;
       const escapedImage = mark === "\\!" && source[linkStart.lastIndex] === "[";
       let end = mark === "[" ? readMention(source, start)?.end : undefined;
-      if (!end && (escapedImage || mark === "[" || mark === "![")) {
+      if (!end && hasLink && (escapedImage || mark === "[" || mark === "![")) {
         const bracket = escapedImage ? linkStart.lastIndex : linkStart.lastIndex - 1;
         end = readInlineLink(source, bracket, mark !== "[")?.end;
       }
@@ -84,7 +87,6 @@ export function inlineCodeSpans(source: string, protectedRanges?: { start: numbe
         linkStart.lastIndex = linkEnd = end;
       }
       nextMarker = linkStart.exec(source);
-      if (opening && opening.index < linkEnd) break;
     }
     if (!opening) break;
     if (opening.index < linkEnd) continue;
@@ -151,20 +153,21 @@ function bracketIndex(source: string) {
   for (let index = 0; index < source.length - 1; index++) if (source[index] === "\\") escaped[++index] = 1;
   const open = new Int32Array(source.length + 1).fill(source.length);
   const close = new Int32Array(source.length + 1).fill(-1);
-  const literalClose = new Int32Array(source.length + 1).fill(-1);
   const double = new Int32Array(source.length + 1).fill(-1);
   const runs = backtickRuns(source);
   let runIndex = runs.length - 1;
   const labelEnd = runs.length >= 2 ? new Int32Array(source.length + 1).fill(-1) : undefined;
+  // 不到两段反引号时，两种右括号位置相同。
+  const literalClose = labelEnd ? new Int32Array(source.length + 1).fill(-1) : close;
   for (let index = source.length - 1; index >= 0; index--) {
     const closing = source[index] === "]" && !escaped[index];
     // ![ 开始图片，也会阻止外层文字链接把图片的 ] 当作自己的结束符。
     const opening = source[index] === "[" && !escaped[index] && (source[index - 1] === "!" || source[index + 1] !== "]");
     open[index] = opening ? index : open[index + 1];
     close[index] = closing ? index : close[index + 1];
-    literalClose[index] = closing ? index : literalClose[index + 1];
     double[index] = closing && source[index + 1] === "]" ? index : double[index + 1];
     if (labelEnd) {
+      literalClose[index] = closing ? index : literalClose[index + 1];
       // 在标签中跳过完整的图片。后面如有配对的 ](，它可以证明前面的 ]( 只是代码的一部分。
       const imageClose = !escaped[index] && source[index] === "!" && source[index + 1] === "[" ? literalClose[index + 2] : -1;
       const image = imageClose >= 0 && source[imageClose + 1] === "(" ? inlineLinkDestination(source, imageClose + 2) : undefined;
@@ -326,16 +329,19 @@ type InlineAtom = { code: string } | { literal: string } | { mention: string } |
 
 // 先把代码、链接、关联保留下来，格式标记不会误匹配其中的星号和反斜杠。
 function protectInline(source: string, atoms: InlineAtom[]): string {
-  const codeSpans = new Map(inlineCodeSpans(source).map((span) => [span.start, span]));
+  const codeSpans = inlineCodeSpans(source);
+  const hasLink = source.includes("](");
   const marker = /\\([!-/:-@[-`{-~])|\[|`+|[\x00\x01-]/g;
   let cursor = 0;
+  let codeIndex = 0;
   let protectedText = "";
   for (let match; (match = marker.exec(source));) {
     const { index } = match;
-    const code = codeSpans.get(index);
+    while (codeSpans[codeIndex]?.start < index) codeIndex++;
+    const code = codeSpans[codeIndex];
     let atom: InlineAtom | undefined;
     let end = marker.lastIndex;
-    if (code) {
+    if (code?.start === index) {
       atom = { code: code.text };
       end = code.end;
     } else if (match[0] === "[" || match[0] === "\\!" && source[end] === "[") {
@@ -344,7 +350,7 @@ function protectInline(source: string, atoms: InlineAtom[]): string {
       if (reference) {
         atom = { mention: unescapeMarkdown(reference.label) };
         end = reference.end;
-      } else {
+      } else if (hasLink) {
         const link = readInlineLink(source, escapedImage ? end : index, escapedImage);
         if (link) {
           end = link.end;
@@ -368,6 +374,7 @@ const EMPHASIS = ["", "italic", "bold", "bold italic"];
 
 // 每段连续星号可以先关闭内层格式，再关闭外层或开启下一段（如 **粗***斜*）。
 function pairEmphasis(source: string): string {
+  if (!source.includes("*")) return source;
   const open: { index: number; width: number }[] = [];
   const delimiters = new Map<number, { width: number; token: string }>();
   const runs = [...source.matchAll(/\*+/g)];
@@ -386,7 +393,7 @@ function pairEmphasis(source: string): string {
       const adjacentItalics = nextRun?.[0].length === 1 && /\S/.test(source[start + remaining] ?? "");
       if (width === 1 && (!precededByText || opening.width === 2 || remaining === 2 && !adjacentItalics)) {
         // 一个没有闭合的斜体标记不能挡住外层粗体的结束。
-        if (opening.width !== 1 || remaining < 2 || !open.slice(0, -1).some((run) => run.width >= 2)) break;
+        if (opening.width !== 1 || remaining < 2 || !open.some((run) => run.width >= 2)) break;
         open.pop();
         continue;
       }

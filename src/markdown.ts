@@ -191,6 +191,12 @@ export interface MubuImage {
 
 const ENTITIES: Record<string, string> = { nbsp: " ", lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" };
 
+// 普通文字和单个无样式 span 无需解析标签或实体。
+function simpleText(html: string) {
+  const text = html.startsWith("<span>") && html.endsWith("</span>") ? html.slice(6, -7) : html;
+  return /[<&\u200b]/.test(text) ? undefined : text;
+}
+
 /** 纯文本；无法转换的表格没有可用正文，返回 undefined（读取时只显示警告） */
 export function plainText(html: string | undefined): string | undefined {
   try {
@@ -203,6 +209,8 @@ export function plainText(html: string | undefined): string | undefined {
 
 export function htmlToText(html: string | undefined): string {
   if (!html) return "";
+  const text = simpleText(html);
+  if (text !== undefined) return text;
   const rows = readTable(html);
   if (rows) return rows.map(row => row.join("\t")).join("\n");
   return html
@@ -262,12 +270,10 @@ function markdownUrl(href: string): string {
 /** 幕布节点 HTML -> 写入时用的格式语法，写进去什么就读回什么 */
 export function htmlToRich(html: string | undefined, docId?: string): string {
   if (!html) return "";
+  const text = simpleText(html);
+  if (text !== undefined) return escapeRich(text);
   const rows = readTable(html);
   if (rows) return tableMarkdown(rows);
-  if (html.startsWith("<span>") && html.endsWith("</span>")) {
-    const body = html.slice(6, -7);
-    if (!/[<&\u200b]/.test(body)) return escapeRich(body);
-  }
   const paragraphs = html.replace(/<\/p>\s*<p\b[^>]*>/gi, "\n");
   return joinPieces((paragraphs.match(TOP_LEVEL) ?? []).flatMap((part): Piece[] => {
     const classes = (part.match(/^<(?:a|span)\b[^>]*?\bclass="([^"]*)"/)?.[1] ?? "").split(/\s+/).filter(Boolean);
@@ -375,8 +381,9 @@ export function nodeContentToMarkdown(node: MubuNode, docId?: string, text = htm
   const remind = due && node.remindAt && node.remindType ? `{remind:${node.remindType}} ` : "";
 
   // 图片接在文字后面，写回时 splitImages 会把幕布图片重新挂到节点上
-  const pictures = (node.images ?? []).map((image) => `![image](${markdownUrl(IMAGE_HOST + image.uri)})`).join(" ");
-  return (heading + emoji + task + due + remind + [text, pictures].filter(Boolean).join(" ")).trimEnd();
+  const pictures = node.images?.map((image) => `![image](${markdownUrl(IMAGE_HOST + image.uri)})`).join(" ");
+  if (pictures) text = text ? text + " " + pictures : pictures;
+  return (heading + emoji + task + due + remind + text).trimEnd();
 }
 
 export function indentNodeContent(content: string, depth: number, table = false): string {
@@ -468,7 +475,7 @@ function tableCells(line: string, tableWidth?: number) {
   let images: string[] = [];
   let start = 0;
   let cell = "";
-  const spans = row.includes("`") ? inlineCodeSpans(row) : [];
+  const spans = inlineCodeSpans(row);
   let code = 0;
   for (const match of row.matchAll(/\\(.)|(\|)/g)) {
     while (code < spans.length && spans[code].end <= match.index) code++;
