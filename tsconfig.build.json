@@ -1,0 +1,11 @@
+{
+  // 发布到 npm 用：Node 不擦除 node_modules 里 .ts 的类型，需编译成 JS
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rewriteRelativeImportExtensions": true,
+    "outDir": "dist",
+    "rootDir": "."
+  },
+  "include": ["index.ts", "src"]
+}

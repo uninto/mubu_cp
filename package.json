@@ -3,13 +3,25 @@
   "version": "1.0.0",
   "description": "MCP server for Mubu (幕布) outline notes",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/uninto/mubu_cp.git"
+  },
   "type": "module",
-  "main": "index.ts",
+  "main": "dist/index.js",
+  "bin": {
+    "mubu_cp": "dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
     "start": "node index.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "test": "node --test \"test/*.test.ts\"",
     "typecheck": "tsc",
     "check": "tsc && node --test \"test/*.test.ts\""

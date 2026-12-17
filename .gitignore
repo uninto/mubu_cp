@@ -1,2 +1,5 @@
 node_modules/
+dist/
 .DS_Store
+# 落地页和设计文档只在本地维护，从这里部署到 EdgeOne
+site/

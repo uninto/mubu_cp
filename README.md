@@ -9,13 +9,7 @@
 
 ## 安装
 
-需要 Node.js 22.18 或更高版本（直接运行 TypeScript，无需构建）。
-
-```sh
-git clone https://github.com/uninto/mubu_cp.git
-cd mubu_cp
-npm install
-```
+需要 Node.js 22.18 或更高版本。无需单独安装，MCP 客户端会通过 `npx -y mubu_cp` 自动从 npm 下载并启动，配置方法见下文“接入 MCP 客户端”。
 
 ## 获取令牌
 
@@ -30,7 +24,7 @@ npm install
 Claude Code：
 
 ```sh
-claude mcp add mubu_cp -e MUBU_JWT_TOKEN=你的令牌 -- node /绝对路径/mubu_cp/index.ts
+claude mcp add mubu_cp -e MUBU_JWT_TOKEN=你的令牌 -- npx -y mubu_cp
 ```
 
 其他客户端（Claude Desktop、Cursor 等）在 MCP 配置中加入：
@@ -39,8 +33,8 @@ claude mcp add mubu_cp -e MUBU_JWT_TOKEN=你的令牌 -- node /绝对路径/mubu
 {
   "mcpServers": {
     "mubu_cp": {
-      "command": "node",
-      "args": ["/绝对路径/mubu_cp/index.ts"],
+      "command": "npx",
+      "args": ["-y", "mubu_cp"],
       "env": { "MUBU_JWT_TOKEN": "你的令牌" }
     }
   }
@@ -84,9 +78,16 @@ claude mcp add mubu_cp -e MUBU_JWT_TOKEN=你的令牌 -- node /绝对路径/mubu
 
 ## 开发
 
+从源码运行不需要构建，Node 会直接执行 TypeScript：
+
 ```sh
+git clone https://github.com/uninto/mubu_cp.git
+cd mubu_cp
+npm install
+npm start        # 等同于 node index.ts
 npm test         # 运行测试
 npm run check    # 类型检查 + 测试
+npm run build    # 编译到 dist/，npm 打包和发布前会自动执行
 ```
 
 ## 许可证
